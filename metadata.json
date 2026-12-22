@@ -1,0 +1,8 @@
+{
+  "name": "Remix Sculta Studio",
+  "description": "An interactive 3D CAD modeling workbench powered by the Sculta pure-Rust WASM engine and Gemini.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
