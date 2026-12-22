@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   QiSendRight,
@@ -814,6 +814,18 @@ function renderUserMessageText(text: string, partSet: Set<string>) {
   });
 }
 
+function extractPromptMentions(text: string): string[] {
+  if (!text) return [];
+  const seen = new Set<string>();
+  const re = /(?:^|[^\w])@([a-zA-Z0-9_]+)/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) {
+    const token = match[1];
+    if (token) seen.add(token);
+  }
+  return Array.from(seen);
+}
+
 function ToolTraceList({
   trace,
   defaultExpanded = false,
@@ -930,18 +942,239 @@ export function AgentPanel({
   const [mentionRange, setMentionRange] = useState<{ start: number; end: number } | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
 
+  // Auto-hiding overlay scrollbar state (shown only during mouse wheel scrolling)
+  const [scrollbarVisible, setScrollbarVisible] = useState(false);
+  const [thumbMetrics, setThumbMetrics] = useState({ top: 0, height: 0, scrollable: false });
+
+  // Left-edge prompt navigation rail & hover preview state
+  const [railVisible, setRailVisible] = useState(false);
+  const [hoveredPromptId, setHoveredPromptId] = useState<string | null>(null);
+  const [hoveredPromptPos, setHoveredPromptPos] = useState<{ top: number; left: number }>({
+    top: 0,
+    left: 0,
+  });
+  const [renderedPromptId, setRenderedPromptId] = useState<string | null>(null);
+  const [previewShown, setPreviewShown] = useState(false);
+  const [previewGlide, setPreviewGlide] = useState(false);
+  const [activePromptId, setActivePromptId] = useState<string | null>(null);
+  const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
+
   const endRef = useRef<HTMLDivElement | null>(null);
+  const streamWrapperRef = useRef<HTMLDivElement | null>(null);
+  const streamRef = useRef<HTMLDivElement | null>(null);
+  const railRef = useRef<HTMLDivElement | null>(null);
+  const messageElsRef = useRef<Record<string, HTMLDivElement | null>>({});
+  const scrollbarHideTimerRef = useRef<number | null>(null);
+  const wheelActiveRef = useRef(false);
+  const highlightTimerRef = useRef<number | null>(null);
+  const previewExitTimerRef = useRef<number | null>(null);
+  const previewRafRef = useRef<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const historyRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const dragCounterRef = useRef(0);
 
   const partNames = Object.keys(parts);
-  const partNameSet = new Set(partNames);
+  const partNameSet = useMemo(() => new Set(Object.keys(parts)), [parts]);
+  const userPrompts = useMemo(
+    () => messages.filter((msg) => msg.role === "user"),
+    [messages],
+  );
   const filteredMentionParts =
     mentionQuery === null
       ? []
       : partNames.filter((name) => name.toLowerCase().includes(mentionQuery.toLowerCase()));
+
+  const updateThumbMetrics = useCallback(() => {
+    const el = streamRef.current;
+    if (!el) return;
+    const { scrollTop, scrollHeight, clientHeight } = el;
+    if (scrollHeight <= clientHeight + 1) {
+      setThumbMetrics((prev) =>
+        prev.scrollable ? { top: 0, height: 0, scrollable: false } : prev,
+      );
+      return;
+    }
+    const trackPad = 4;
+    const trackHeight = Math.max(0, clientHeight - trackPad * 2);
+    const height = Math.max(28, (clientHeight / scrollHeight) * trackHeight);
+    const maxScroll = scrollHeight - clientHeight;
+    const ratio = maxScroll > 0 ? Math.min(1, Math.max(0, scrollTop / maxScroll)) : 0;
+    const top = trackPad + ratio * Math.max(0, trackHeight - height);
+    setThumbMetrics({ top, height, scrollable: true });
+  }, []);
+
+  const updateActivePrompt = useCallback(() => {
+    const el = streamRef.current;
+    if (!el || userPrompts.length === 0) {
+      setActivePromptId(null);
+      return;
+    }
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distanceFromBottom < 24) {
+      setActivePromptId(userPrompts[userPrompts.length - 1].id);
+      return;
+    }
+    const containerRect = el.getBoundingClientRect();
+    const anchorY = containerRect.top + el.clientHeight * 0.35;
+    let bestId = userPrompts[0].id;
+    let bestDist = Infinity;
+    for (const prompt of userPrompts) {
+      const node = messageElsRef.current[prompt.id];
+      if (!node) continue;
+      const rect = node.getBoundingClientRect();
+      const dist = Math.abs(rect.top - anchorY);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestId = prompt.id;
+      }
+    }
+    setActivePromptId(bestId);
+  }, [userPrompts]);
+
+  const scheduleScrollbarHide = useCallback(() => {
+    if (scrollbarHideTimerRef.current !== null) {
+      window.clearTimeout(scrollbarHideTimerRef.current);
+    }
+    scrollbarHideTimerRef.current = window.setTimeout(() => {
+      setScrollbarVisible(false);
+      wheelActiveRef.current = false;
+      scrollbarHideTimerRef.current = null;
+    }, 850);
+  }, []);
+
+  const handleStreamWheel = useCallback(() => {
+    const el = streamRef.current;
+    if (!el) return;
+    if (el.scrollHeight <= el.clientHeight + 1) return;
+    updateThumbMetrics();
+    wheelActiveRef.current = true;
+    setScrollbarVisible(true);
+    scheduleScrollbarHide();
+  }, [updateThumbMetrics, scheduleScrollbarHide]);
+
+  const handleStreamScroll = useCallback(() => {
+    updateThumbMetrics();
+    updateActivePrompt();
+    if (wheelActiveRef.current) {
+      scheduleScrollbarHide();
+    }
+  }, [updateThumbMetrics, updateActivePrompt, scheduleScrollbarHide]);
+
+  const handleStreamMouseMove = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      if (userPrompts.length === 0) {
+        if (railVisible) setRailVisible(false);
+        return;
+      }
+      const wrapper = streamWrapperRef.current;
+      if (!wrapper) return;
+      const rect = wrapper.getBoundingClientRect();
+      const distX = e.clientX - rect.left;
+      const insideRail = Boolean(railRef.current && railRef.current.contains(e.target as Node));
+      if ((distX >= -4 && distX <= 28) || insideRail) {
+        if (!railVisible) setRailVisible(true);
+      } else if (railVisible) {
+        setRailVisible(false);
+        setHoveredPromptId(null);
+      }
+    },
+    [userPrompts.length, railVisible],
+  );
+
+  const handleStreamMouseLeave = useCallback(() => {
+    setRailVisible(false);
+    setHoveredPromptId(null);
+  }, []);
+
+  const scrollToPrompt = useCallback((msgId: string) => {
+    const container = streamRef.current;
+    const target = messageElsRef.current[msgId];
+    if (!container || !target) return;
+    const containerRect = container.getBoundingClientRect();
+    const targetRect = target.getBoundingClientRect();
+    const offsetWithinStream = targetRect.top - containerRect.top + container.scrollTop;
+    const desiredScrollTop = Math.max(
+      0,
+      offsetWithinStream - Math.max(20, (container.clientHeight - targetRect.height) * 0.25),
+    );
+    container.scrollTo({ top: desiredScrollTop, behavior: "smooth" });
+    setActivePromptId(msgId);
+    setHighlightedMsgId(msgId);
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    highlightTimerRef.current = window.setTimeout(() => {
+      setHighlightedMsgId(null);
+      highlightTimerRef.current = null;
+    }, 1600);
+  }, []);
+
+  useEffect(() => {
+    const isOpen = railVisible && Boolean(hoveredPromptId);
+    if (isOpen && hoveredPromptId) {
+      if (previewExitTimerRef.current !== null) {
+        window.clearTimeout(previewExitTimerRef.current);
+        previewExitTimerRef.current = null;
+      }
+      const alreadyMounted = renderedPromptId !== null && previewShown;
+      setRenderedPromptId(hoveredPromptId);
+      setPreviewGlide(alreadyMounted);
+      if (previewRafRef.current !== null) {
+        window.cancelAnimationFrame(previewRafRef.current);
+      }
+      previewRafRef.current = window.requestAnimationFrame(() => {
+        setPreviewShown(true);
+        previewRafRef.current = null;
+      });
+    } else if (renderedPromptId !== null) {
+      setPreviewShown(false);
+      setPreviewGlide(false);
+      if (previewExitTimerRef.current !== null) {
+        window.clearTimeout(previewExitTimerRef.current);
+      }
+      previewExitTimerRef.current = window.setTimeout(() => {
+        setRenderedPromptId(null);
+        previewExitTimerRef.current = null;
+      }, 190);
+    }
+  }, [railVisible, hoveredPromptId]);
+
+  useEffect(() => {
+    return () => {
+      if (scrollbarHideTimerRef.current !== null) {
+        window.clearTimeout(scrollbarHideTimerRef.current);
+      }
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+      if (previewExitTimerRef.current !== null) {
+        window.clearTimeout(previewExitTimerRef.current);
+      }
+      if (previewRafRef.current !== null) {
+        window.cancelAnimationFrame(previewRafRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (userPrompts.length === 0) {
+      setRailVisible(false);
+      setHoveredPromptId(null);
+      setActivePromptId(null);
+    }
+  }, [userPrompts.length]);
+
+  useEffect(() => {
+    const el = streamRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      updateThumbMetrics();
+      updateActivePrompt();
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [updateThumbMetrics, updateActivePrompt]);
 
   useEffect(() => {
     if (focusComposerTick > 0) {
@@ -956,7 +1189,12 @@ export function AgentPanel({
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, loading]);
+    const raf = window.requestAnimationFrame(() => {
+      updateThumbMetrics();
+      updateActivePrompt();
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [messages, loading, updateThumbMetrics, updateActivePrompt]);
 
   useEffect(() => {
     if (!previewModal) return;
@@ -1332,108 +1570,310 @@ export function AgentPanel({
         </div>
       </div>
 
-      {/* Message stream */}
-      <div className="flex-1 overflow-y-auto px-5 py-4 space-y-5">
-        {messages.map((msg) => (
-          <div
-            key={msg.id}
-            className={
-              msg.role === "user"
-                ? "group flex flex-col items-end gap-2"
-                : "flex flex-col items-start"
-            }
-          >
-            {msg.role === "user" ? (
-              <div className="flex items-start justify-end gap-1.5 w-full">
-                {onRecallMessage && (
-                  <button
-                    type="button"
-                    disabled={loading}
-                    onClick={() => onRecallMessage(msg.id)}
-                    className="mt-1 flex items-center justify-center w-6 h-6 rounded-md text-[#9CA3AF] hover:text-[#0F766E] hover:bg-[#F0FDFA] opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 transition-all shrink-0 disabled:opacity-30 disabled:cursor-not-allowed"
-                    title={t("撤回此条及后续回复，并回填到输入框", "Recall this message and edit")}
-                    aria-label={t("撤回消息", "Recall message")}
-                  >
-                    <QiArrowCornerUpLeft size={14} optical />
-                  </button>
-                )}
-                <div className="flex flex-col items-end gap-2 max-w-[86%]">
-                  {msg.images && msg.images.length > 0 && (
-                    <div className="flex flex-wrap justify-end gap-2">
-                      {msg.images.map((img) => (
-                        <button
-                          key={img.id}
-                          type="button"
-                          onClick={() => setPreviewModal(img)}
-                          className="block rounded-lg overflow-hidden border border-[#DCE0E6] bg-[#F8F9FB] hover:border-[#0F766E] transition-colors"
-                          title={t("点击放大查看", "Click to enlarge")}
-                        >
-                          <img
-                            src={img.previewUrl}
-                            alt={img.name}
-                            referrerPolicy="no-referrer"
-                            className="w-24 h-24 object-cover block"
-                          />
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                  {msg.text && (
-                    <div className="px-3.5 py-2.5 rounded-xl bg-white border border-[#DCE0E6] text-[#111827] shadow-[0_1px_2px_rgba(15,23,42,0.03)] text-[13px] leading-relaxed whitespace-pre-wrap">
-                      {renderUserMessageText(msg.text, partNameSet)}
-                    </div>
-                  )}
-                </div>
-              </div>
-            ) : (
-              <div className="w-full">
-                <div
-                  className={`w-full min-w-0 text-[13px] ${
-                    msg.error
-                      ? "px-3.5 py-2.5 rounded-lg bg-[#FEF2F2] border border-[#FECACA] text-[#991B1B]"
-                      : "text-[#1F2937]"
-                  }`}
-                >
-                  <MarkdownMessage content={msg.text} isError={msg.error} />
-                </div>
-                {msg.toolTrace && <ToolTraceList trace={msg.toolTrace} />}
-                {(msg.model || typeof msg.elapsedMs === "number") && (
-                  <p className="mt-1.5 text-[11px] text-[#9CA3AF] tabular-nums">
-                    {msg.model && <span className="font-mono">{msg.model}</span>}
-                    {msg.fallbackUsed && (
-                      <span className="ml-1.5">
-                        {t("（已自动降级为低思考）", "(auto-downgraded to low thinking)")}
-                      </span>
+      {/* Message stream wrapper with auto-hiding overlay scrollbar & left-edge prompt rail */}
+      <div
+        ref={streamWrapperRef}
+        className="relative flex-1 min-h-0"
+        onMouseMove={handleStreamMouseMove}
+        onMouseLeave={handleStreamMouseLeave}
+      >
+        <div
+          ref={streamRef}
+          onWheel={handleStreamWheel}
+          onScroll={handleStreamScroll}
+          className="h-full overflow-y-auto chat-scrollbar-hidden px-5 py-4 space-y-5"
+        >
+          {messages.map((msg) => {
+            const isHighlighted = highlightedMsgId === msg.id;
+            return (
+              <div
+                key={msg.id}
+                ref={(el) => {
+                  messageElsRef.current[msg.id] = el;
+                }}
+                className={
+                  msg.role === "user"
+                    ? "group flex flex-col items-end gap-2"
+                    : "flex flex-col items-start"
+                }
+              >
+                {msg.role === "user" ? (
+                  <div className="flex items-start justify-end gap-1.5 w-full">
+                    {onRecallMessage && (
+                      <button
+                        type="button"
+                        disabled={loading}
+                        onClick={() => onRecallMessage(msg.id)}
+                        className="mt-1 flex items-center justify-center w-6 h-6 rounded-md text-[#9CA3AF] hover:text-[#0F766E] hover:bg-[#F0FDFA] opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 transition-all shrink-0 disabled:opacity-30 disabled:cursor-not-allowed"
+                        title={t("撤回此条及后续回复，并回填到输入框", "Recall this message and edit")}
+                        aria-label={t("撤回消息", "Recall message")}
+                      >
+                        <QiArrowCornerUpLeft size={14} optical />
+                      </button>
                     )}
-                    {msg.model && typeof msg.elapsedMs === "number" && <span className="mx-1.5">·</span>}
-                    {typeof msg.elapsedMs === "number" && <span>{(msg.elapsedMs / 1000).toFixed(1)} s</span>}
-                  </p>
+                    <div
+                      className={`flex flex-col items-end gap-2 max-w-[86%] rounded-xl transition-all duration-300 ${
+                        isHighlighted && !msg.text
+                          ? "p-1 ring-2 ring-[#0F766E]/45 bg-[#F0FDFA]/70"
+                          : ""
+                      }`}
+                    >
+                      {msg.images && msg.images.length > 0 && (
+                        <div className="flex flex-wrap justify-end gap-2">
+                          {msg.images.map((img) => (
+                            <button
+                              key={img.id}
+                              type="button"
+                              onClick={() => setPreviewModal(img)}
+                              className="block rounded-lg overflow-hidden border border-[#DCE0E6] bg-[#F8F9FB] hover:border-[#0F766E] transition-colors"
+                              title={t("点击放大查看", "Click to enlarge")}
+                            >
+                              <img
+                                src={img.previewUrl}
+                                alt={img.name}
+                                referrerPolicy="no-referrer"
+                                className="w-24 h-24 object-cover block"
+                              />
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      {msg.text && (
+                        <div
+                          className={`px-3.5 py-2.5 rounded-xl border text-[#111827] shadow-[0_1px_2px_rgba(15,23,42,0.03)] text-[13px] leading-relaxed whitespace-pre-wrap transition-all duration-300 ${
+                            isHighlighted
+                              ? "bg-[#F0FDFA] border-[#0F766E] ring-2 ring-[#0F766E]/30"
+                              : "bg-white border-[#DCE0E6]"
+                          }`}
+                        >
+                          {renderUserMessageText(msg.text, partNameSet)}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="w-full">
+                    <div
+                      className={`w-full min-w-0 text-[13px] ${
+                        msg.error
+                          ? "px-3.5 py-2.5 rounded-lg bg-[#FEF2F2] border border-[#FECACA] text-[#991B1B]"
+                          : "text-[#1F2937]"
+                      }`}
+                    >
+                      <MarkdownMessage content={msg.text} isError={msg.error} />
+                    </div>
+                    {msg.toolTrace && <ToolTraceList trace={msg.toolTrace} />}
+                    {(msg.model || typeof msg.elapsedMs === "number") && (
+                      <p className="mt-1.5 text-[11px] text-[#9CA3AF] tabular-nums">
+                        {msg.model && <span className="font-mono">{msg.model}</span>}
+                        {msg.fallbackUsed && (
+                          <span className="ml-1.5">
+                            {t("（已自动降级为低思考）", "(auto-downgraded to low thinking)")}
+                          </span>
+                        )}
+                        {msg.model && typeof msg.elapsedMs === "number" && <span className="mx-1.5">·</span>}
+                        {typeof msg.elapsedMs === "number" && <span>{(msg.elapsedMs / 1000).toFixed(1)} s</span>}
+                      </p>
+                    )}
+                  </div>
                 )}
               </div>
-            )}
-          </div>
-        ))}
+            );
+          })}
 
-        {loading && (
-          <div className="py-2">
-            <div className="flex items-center gap-2 text-xs text-[#374151]">
-              <QiLoader size={14} optical className="animate-spin text-[#0F766E] shrink-0" />
-              <span className="leading-snug">
-                {streamingStatus ||
-                  t(
-                    "正在调用 Gemini 与 Sculta 内核构建并校验几何体...",
-                    "Building and validating geometry with Gemini & Sculta...",
-                  )}
-              </span>
+          {loading && (
+            <div className="py-2">
+              <div className="flex items-center gap-2 text-xs text-[#374151]">
+                <QiLoader size={14} optical className="animate-spin text-[#0F766E] shrink-0" />
+                <span className="leading-snug">
+                  {streamingStatus ||
+                    t(
+                      "正在调用 Gemini 与 Sculta 内核构建并校验几何体...",
+                      "Building and validating geometry with Gemini & Sculta...",
+                    )}
+                </span>
+              </div>
+              {liveToolTrace.length > 0 && (
+                <ToolTraceList trace={liveToolTrace} defaultExpanded />
+              )}
             </div>
-            {liveToolTrace.length > 0 && (
-              <ToolTraceList trace={liveToolTrace} defaultExpanded />
-            )}
+          )}
+
+          <div ref={endRef} />
+        </div>
+
+        {/* Auto-hiding overlay scrollbar thumb (visible only on wheel scroll, fades out ~0.85s after stop) */}
+        {thumbMetrics.scrollable && (
+          <div
+            aria-hidden="true"
+            className={`pointer-events-none absolute top-0 bottom-0 right-1 w-[5px] z-10 transition-opacity ${
+              scrollbarVisible ? "opacity-100 duration-150" : "opacity-0 duration-300"
+            }`}
+          >
+            <div
+              className="absolute left-0 right-0 rounded-full bg-[#CBD2D9]"
+              style={{
+                top: `${thumbMetrics.top}px`,
+                height: `${thumbMetrics.height}px`,
+              }}
+            />
           </div>
         )}
 
-        <div ref={endRef} />
+        {/* Left-edge minimal prompt navigation rail (appears only when cursor approaches left edge) */}
+        {userPrompts.length > 0 && (
+          <div
+            ref={railRef}
+            aria-label={t("提问导航", "Prompt navigation")}
+            className={`absolute left-0 top-1/2 -translate-y-1/2 z-20 flex flex-col max-h-[calc(100%-24px)] overflow-y-auto chat-scrollbar-hidden py-1.5 transition-[opacity,transform] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+              userPrompts.length > 14 ? "gap-0.5" : "gap-1"
+            } ${
+              railVisible
+                ? "opacity-100 translate-x-0 pointer-events-auto"
+                : "opacity-0 -translate-x-1 pointer-events-none"
+            }`}
+            onMouseEnter={() => setRailVisible(true)}
+            onMouseLeave={() => {
+              setHoveredPromptId(null);
+            }}
+          >
+            {userPrompts.map((prompt, idx) => {
+              const isHovered = hoveredPromptId === prompt.id;
+              const isActive =
+                activePromptId === prompt.id ||
+                (!activePromptId && idx === userPrompts.length - 1);
+              return (
+                <button
+                  key={prompt.id}
+                  type="button"
+                  onMouseEnter={(e) => {
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    setHoveredPromptId(prompt.id);
+                    setHoveredPromptPos({
+                      top: rect.top + rect.height * 0.5,
+                      left: rect.right + 2,
+                    });
+                  }}
+                  onFocus={(e) => {
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    setRailVisible(true);
+                    setHoveredPromptId(prompt.id);
+                    setHoveredPromptPos({
+                      top: rect.top + rect.height * 0.5,
+                      left: rect.right + 2,
+                    });
+                  }}
+                  onBlur={() => setHoveredPromptId(null)}
+                  onClick={() => scrollToPrompt(prompt.id)}
+                  className="group/dash flex items-center justify-start pl-1.5 pr-1 h-3 shrink-0 focus:outline-none"
+                  aria-label={t(
+                    `跳转到第 ${idx + 1} 条提问`,
+                    `Jump to prompt ${idx + 1}`,
+                  )}
+                >
+                  <span
+                    className={`block rounded-full origin-left transition-[width,height,background-color,box-shadow,transform] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                      isHovered
+                        ? "w-3.5 h-[3px] bg-[#374151] shadow-[0_1px_4px_rgba(15,23,42,0.28)]"
+                        : isActive
+                          ? "w-2.5 h-[2.5px] bg-[#6B7280] shadow-[0_1px_2px_rgba(15,23,42,0.14)]"
+                          : "w-2.5 h-[2.5px] bg-[#D1D5DB] group-hover/dash:w-3 group-hover/dash:bg-[#9CA3AF]"
+                    }`}
+                  />
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
+
+      {/* Floating preview popover card for hovered prompt dash */}
+      {renderedPromptId &&
+        (() => {
+          const promptIdx = userPrompts.findIndex((p) => p.id === renderedPromptId);
+          if (promptIdx === -1) return null;
+          const prompt = userPrompts[promptIdx];
+          const mentions = extractPromptMentions(prompt.text);
+          const imageCount = prompt.images?.length ?? 0;
+          const maxLeft = Math.max(8, window.innerWidth - 232);
+          const clampedLeft = Math.min(Math.max(8, hoveredPromptPos.left), maxLeft);
+          const clampedTop = Math.min(
+            Math.max(64, hoveredPromptPos.top - 22),
+            Math.max(64, window.innerHeight - 116),
+          );
+          return createPortal(
+            <div
+              role="tooltip"
+              style={{
+                top: `${clampedTop}px`,
+                left: `${clampedLeft}px`,
+                transitionProperty: previewGlide ? "opacity, transform, top" : "opacity, transform",
+                transitionDuration: previewGlide ? "190ms" : "180ms",
+                transitionTimingFunction: "cubic-bezier(0.22, 1, 0.36, 1)",
+              }}
+              className={`pointer-events-none fixed z-[70] w-56 max-w-[calc(100vw-24px)] bg-white/95 backdrop-blur-md border border-[#DCE0E6]/90 ring-1 ring-[#0F172A]/[0.03] rounded-xl shadow-[0_4px_12px_-2px_rgba(15,23,42,0.08),0_14px_32px_-6px_rgba(15,23,42,0.16),0_0_0_1px_rgba(255,255,255,0.7)_inset] px-2.5 py-2 will-change-[opacity,transform,top] ${
+                previewShown
+                  ? "opacity-100 translate-x-0 scale-100"
+                  : "opacity-0 -translate-x-1.5 scale-[0.97]"
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2 mb-0.5">
+                <span className="text-[10px] font-medium text-[#9CA3AF] tabular-nums">
+                  {t(
+                    `提问 ${promptIdx + 1}/${userPrompts.length}`,
+                    `${promptIdx + 1}/${userPrompts.length}`,
+                  )}
+                </span>
+                <span className="text-[10px] text-[#9CA3AF]">
+                  {t("点击定位", "Jump")}
+                </span>
+              </div>
+              {prompt.text ? (
+                <p className="text-[11.5px] leading-snug text-[#1F2937] line-clamp-2 break-words">
+                  {renderUserMessageText(prompt.text, partNameSet)}
+                </p>
+              ) : (
+                <p className="text-[11px] text-[#6B7280] italic">
+                  {t("仅发送参考图片", "Image-only prompt")}
+                </p>
+              )}
+              {(mentions.length > 0 || imageCount > 0) && (
+                <div className="mt-1.5 pt-1 border-t border-[#EEF0F3] flex items-center flex-wrap gap-1">
+                  {mentions.slice(0, 3).map((name) => {
+                    const isKnown = partNameSet.has(name);
+                    return (
+                      <span
+                        key={name}
+                        className={`font-mono text-[10px] px-1 py-0.5 rounded leading-tight ${
+                          isKnown
+                            ? "text-[#0F766E] bg-[#F0FDFA]"
+                            : "text-[#64748B] bg-[#F3F4F6]"
+                        }`}
+                      >
+                        @{name}
+                      </span>
+                    );
+                  })}
+                  {mentions.length > 3 && (
+                    <span className="text-[10px] text-[#9CA3AF] tabular-nums">
+                      +{mentions.length - 3}
+                    </span>
+                  )}
+                  {imageCount > 0 && (
+                    <span className="ml-auto inline-flex items-center gap-0.5 text-[10px] text-[#6B7280] tabular-nums shrink-0">
+                      <QiSquareImagePlus size={11} optical className="shrink-0" />
+                      {t(
+                        `${imageCount} 张`,
+                        `${imageCount}`,
+                      )}
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>,
+            document.body,
+          );
+        })()}
 
       {/* Composer */}
       <div className="p-4 border-t border-[#E5E7EB] bg-[#FAFAFB]">

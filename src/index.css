@@ -49,6 +49,18 @@
   background: #9aa5b1;
 }
 
+/* Auto-hiding overlay scrollbar container for the AI chat stream */
+.chat-scrollbar-hidden {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.chat-scrollbar-hidden::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

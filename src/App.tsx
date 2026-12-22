@@ -6,6 +6,7 @@ import { ExportMenu } from "./components/ExportMenu";
 import { InspectPanel } from "./components/InspectPanel";
 import { ScultaUpdateButton } from "./components/ScultaUpdateButton";
 import { SettingsMenu, type SettingsOpenSignal } from "./components/SettingsMenu";
+import { ShortcutsButton } from "./components/ShortcutsModal";
 import { SkillDocsView } from "./components/SkillDocsView";
 import { Viewport3D, type PartTransformPayload } from "./components/Viewport3D";
 import {
@@ -1396,6 +1397,7 @@ export default function App() {
             scriptCode={codeDraft}
             onExportBackup={handleExportBackup}
           />
+          <ShortcutsButton />
           <SettingsMenu
             unit={(snapshot?.unit || "mm") as ScultaUnit}
             onUnitChange={handleUnitChange}
