@@ -13,7 +13,7 @@ export type GizmoViewId =
   | "bottom";
 
 interface OrientationGizmoProps {
-  cameraRef: { current: THREE.PerspectiveCamera | null };
+  cameraRef: { current: THREE.Camera | null };
   controlsRef: { current: OrbitControls | null };
   hasModel: boolean;
   onSelectView: (view: GizmoViewId) => void;

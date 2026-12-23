@@ -199,14 +199,6 @@ export function getProviderPresetText(preset: ProviderPresetMeta, isEn: boolean)
   };
 }
 
-export const DEFAULT_CUSTOM_PROVIDER_CONFIG: CustomProviderConfig = {
-  provider: "openai",
-  baseUrl: "https://api.openai.com/v1",
-  model: "gpt-4.1",
-  supportsVision: true,
-  allowLocal: false,
-};
-
 export function isValidCustomProviderConfig(config: CustomProviderConfig): boolean {
   return Boolean(config.baseUrl.trim() && config.model.trim());
 }

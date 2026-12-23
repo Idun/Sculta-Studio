@@ -18,6 +18,18 @@ import type {
   ScultaExportFormat,
   ScultaUnit,
 } from "sculta-3d";
+import {
+  AgentTurnHarness,
+  HarnessCheckpointStore,
+  getHarnessToolMeta,
+} from "./agentHarness";
+import {
+  bobEngine,
+  registerBobRoutes,
+  GEMINI_BOB_TOOLS,
+  OPENAI_BOB_TOOLS,
+} from "./bobEngine";
+import type { ModelingEngine } from "./src/types";
 
 dotenv.config();
 
@@ -324,6 +336,37 @@ mug = _body
   },
 ];
 
+type SceneAnimationMode = "turntable" | "explode" | "assemble" | "float" | "custom";
+type SceneAnimationEasing = "linear" | "easeInOut" | "easeOut" | "easeIn";
+
+interface SceneAnimationKeyframe {
+  time: number;
+  part?: string;
+  position?: [number, number, number];
+  rotation?: [number, number, number];
+  scale?: number | [number, number, number];
+  easing?: SceneAnimationEasing;
+}
+
+interface SceneAnimationSpec {
+  enabled: boolean;
+  title: string;
+  description?: string;
+  duration: number;
+  loop: boolean;
+  mode: SceneAnimationMode;
+  intensity?: number;
+  tracks?: SceneAnimationKeyframe[];
+  createdAt: number;
+}
+
+interface SessionHistoryEntry {
+  code: string;
+  unit: string;
+  canWasmUndo: boolean;
+  redoDeltaCode?: string;
+}
+
 interface SessionRecord {
   id: string;
   session: ScultaSession;
@@ -331,6 +374,9 @@ interface SessionRecord {
   unit: string;
   revision: number;
   assets: Map<string, Uint8Array>;
+  animation: SceneAnimationSpec | null;
+  undoHistory: SessionHistoryEntry[];
+  redoHistory: SessionHistoryEntry[];
   updatedAt: number;
 }
 
@@ -351,9 +397,23 @@ interface SnapshotPayload {
   featuresByPart: Record<string, ScultaFeaturesResult>;
   glbAvailable: boolean;
   assets: string[];
+  animation: SceneAnimationSpec | null;
 }
 
 const sessions = new Map<string, SessionRecord>();
+interface SleepingScultaSnapshot {
+  id: string;
+  code: string;
+  unit: string;
+  revision: number;
+  assets: Map<string, Uint8Array>;
+  animation: SceneAnimationSpec | null;
+  updatedAt: number;
+}
+const sleepingScultaSnapshots = new Map<string, SleepingScultaSnapshot>();
+let activeModelingEngine: ModelingEngine = "sculta";
+let scultaSleeping = false;
+const harnessCheckpoints = new HarnessCheckpointStore<SceneAnimationSpec>(64);
 let enginePromise: Promise<ScultaEngine> | null = null;
 let installedSkillContent = "";
 let installedSkillPath = ".agents/skills/sculta/SKILL.md";
@@ -541,10 +601,41 @@ function loadSkillFile() {
 loadSkillFile();
 
 function getEngine(): Promise<ScultaEngine> {
+  scultaSleeping = false;
   if (!enginePromise) {
     enginePromise = loadSculta();
   }
   return enginePromise;
+}
+
+function hibernateSculta() {
+  if (scultaSleeping && !enginePromise && sessions.size === 0) return;
+  for (const [id, rec] of sessions.entries()) {
+    sleepingScultaSnapshots.set(id, {
+      id: rec.id,
+      code: rec.code,
+      unit: rec.unit,
+      revision: rec.revision,
+      assets: new Map(rec.assets),
+      animation: rec.animation,
+      updatedAt: rec.updatedAt,
+    });
+    try {
+      rec.session.free();
+    } catch {
+      // Ignore WASM free errors
+    }
+  }
+  sessions.clear();
+  enginePromise = null;
+  scultaSleeping = true;
+}
+
+async function wakeSculta(): Promise<void> {
+  bobEngine.hibernate();
+  scultaSleeping = false;
+  activeModelingEngine = "sculta";
+  await getEngine();
 }
 
 function pruneSessions() {
@@ -589,6 +680,9 @@ function applyPresetToSession(rec: SessionRecord, preset: PresetItem) {
   const obs = rec.session.eval(preset.code, { strict: true, unit: preset.unit });
   rec.code = preset.code.trim();
   rec.unit = preset.unit;
+  rec.animation = null;
+  rec.undoHistory = [];
+  rec.redoHistory = [];
   rec.revision += 1;
   rec.updatedAt = Date.now();
   return obs;
@@ -661,6 +755,11 @@ function restoreSessionState(rec: SessionRecord, prevCode: string, prevUnit: str
 }
 
 async function getOrCreateSession(req: Request): Promise<SessionRecord> {
+  if (!bobEngine.isSleeping()) {
+    bobEngine.hibernate();
+  }
+  scultaSleeping = false;
+  activeModelingEngine = "sculta";
   pruneSessions();
   const id = extractSessionId(req);
   const existing = sessions.get(id);
@@ -670,6 +769,33 @@ async function getOrCreateSession(req: Request): Promise<SessionRecord> {
   }
   const engine = await getEngine();
   const session = engine.createSession();
+  const sleepingSnap = sleepingScultaSnapshots.get(id);
+  if (sleepingSnap) {
+    sleepingScultaSnapshots.delete(id);
+    const rec: SessionRecord = {
+      id,
+      session,
+      code: sleepingSnap.code,
+      unit: sleepingSnap.unit,
+      revision: sleepingSnap.revision,
+      assets: sleepingSnap.assets,
+      animation: sleepingSnap.animation,
+      undoHistory: [],
+      redoHistory: [],
+      updatedAt: Date.now(),
+    };
+    try {
+      syncAssetsToSession(rec);
+      rec.session.setUnit(sleepingSnap.unit);
+      if (sleepingSnap.code.trim()) {
+        rec.session.eval(sleepingSnap.code, { strict: false, unit: sleepingSnap.unit });
+      }
+    } catch {
+      // Safe fallback to fresh session state if replay fails
+    }
+    sessions.set(id, rec);
+    return rec;
+  }
   const rec: SessionRecord = {
     id,
     session,
@@ -677,6 +803,9 @@ async function getOrCreateSession(req: Request): Promise<SessionRecord> {
     unit: "mm",
     revision: 0,
     assets: new Map<string, Uint8Array>(),
+    animation: null,
+    undoHistory: [],
+    redoHistory: [],
     updatedAt: Date.now(),
   };
   sessions.set(id, rec);
@@ -714,6 +843,143 @@ function buildSnapshot(rec: SessionRecord, options?: { compact?: boolean }): Sna
     featuresByPart,
     glbAvailable: partNames.length > 0,
     assets: Array.from(rec.assets.keys()),
+    animation: rec.animation,
+  };
+}
+
+const ALLOWED_ANIM_MODES = new Set<SceneAnimationMode>([
+  "turntable",
+  "explode",
+  "assemble",
+  "float",
+  "custom",
+]);
+const ALLOWED_ANIM_EASINGS = new Set<SceneAnimationEasing>([
+  "linear",
+  "easeInOut",
+  "easeOut",
+  "easeIn",
+]);
+
+function toVec3Tuple(val: unknown): [number, number, number] | undefined {
+  if (!Array.isArray(val) || val.length < 3) return undefined;
+  const x = Number(val[0]);
+  const y = Number(val[1]);
+  const z = Number(val[2]);
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return undefined;
+  return [x, y, z];
+}
+
+function normalizeAnimationSpec(
+  rawArgs: Record<string, unknown>,
+  validParts: Set<string>
+): { spec: SceneAnimationSpec | null; error?: string } {
+  const enabled = rawArgs.enabled !== false;
+  if (!enabled) {
+    return { spec: null };
+  }
+  const modeRaw = typeof rawArgs.mode === "string" ? rawArgs.mode.trim() : "turntable";
+  const mode: SceneAnimationMode = ALLOWED_ANIM_MODES.has(modeRaw as SceneAnimationMode)
+    ? (modeRaw as SceneAnimationMode)
+    : "turntable";
+  const durationRaw = Number(rawArgs.duration);
+  const duration = Number.isFinite(durationRaw)
+    ? Math.min(Math.max(durationRaw, 0.5), 60)
+    : mode === "turntable"
+      ? 8
+      : mode === "explode"
+        ? 3.2
+        : mode === "assemble"
+          ? 3.6
+          : mode === "float"
+            ? 5.5
+            : 4;
+  const loop = typeof rawArgs.loop === "boolean" ? rawArgs.loop : true;
+  const intensityRaw = Number(rawArgs.intensity);
+  const intensity = Number.isFinite(intensityRaw)
+    ? Math.min(Math.max(intensityRaw, 0.4), 2)
+    : 1;
+  const defaultTitleMap: Record<SceneAnimationMode, string> = {
+    turntable: "360° 转台展示",
+    explode: "爆炸拆解动画",
+    assemble: "逐件装配动画",
+    float: "悬浮展示动画",
+    custom: "关键帧动画",
+  };
+  const title =
+    typeof rawArgs.title === "string" && rawArgs.title.trim()
+      ? rawArgs.title.trim().slice(0, 40)
+      : defaultTitleMap[mode];
+  const description =
+    typeof rawArgs.description === "string" && rawArgs.description.trim()
+      ? rawArgs.description.trim().slice(0, 140)
+      : undefined;
+
+  let tracks: SceneAnimationKeyframe[] | undefined;
+  if (mode === "custom") {
+    const rawTracks = Array.isArray(rawArgs.tracks) ? rawArgs.tracks : [];
+    const normalized: SceneAnimationKeyframe[] = [];
+    for (const item of rawTracks) {
+      if (!item || typeof item !== "object") continue;
+      const obj = item as Record<string, unknown>;
+      const tRaw = Number(obj.time);
+      if (!Number.isFinite(tRaw)) continue;
+      const time = Math.min(Math.max(tRaw, 0), duration);
+      const partRaw = typeof obj.part === "string" ? obj.part.trim() : "";
+      const part =
+        partRaw && partRaw !== "__all__" && (validParts.size === 0 || validParts.has(partRaw))
+          ? partRaw
+          : partRaw === "__all__" || !partRaw
+            ? undefined
+            : partRaw;
+      const position = toVec3Tuple(obj.position);
+      const rotation = toVec3Tuple(obj.rotation);
+      let scale: number | [number, number, number] | undefined;
+      if (typeof obj.scale === "number" && Number.isFinite(obj.scale) && obj.scale > 0.01) {
+        scale = Math.min(obj.scale, 10);
+      } else {
+        const sVec = toVec3Tuple(obj.scale);
+        if (sVec && sVec[0] > 0.01 && sVec[1] > 0.01 && sVec[2] > 0.01) {
+          scale = [Math.min(sVec[0], 10), Math.min(sVec[1], 10), Math.min(sVec[2], 10)];
+        }
+      }
+      const easingRaw = typeof obj.easing === "string" ? obj.easing.trim() : "";
+      const easing: SceneAnimationEasing | undefined = ALLOWED_ANIM_EASINGS.has(
+        easingRaw as SceneAnimationEasing
+      )
+        ? (easingRaw as SceneAnimationEasing)
+        : undefined;
+      normalized.push({
+        time,
+        ...(part ? { part } : {}),
+        ...(position ? { position } : {}),
+        ...(rotation ? { rotation } : {}),
+        ...(scale !== undefined ? { scale } : {}),
+        ...(easing ? { easing } : {}),
+      });
+    }
+    if (normalized.length < 2) {
+      return {
+        spec: null,
+        error: "custom 模式至少需要 2 个有效的 tracks 关键帧（包含 time 以及 position/rotation/scale 中的至少一项）。",
+      };
+    }
+    normalized.sort((a, b) => a.time - b.time);
+    tracks = normalized;
+  }
+
+  return {
+    spec: {
+      enabled: true,
+      title,
+      ...(description ? { description } : {}),
+      duration,
+      loop,
+      mode,
+      ...(mode === "explode" || mode === "assemble" ? { intensity } : {}),
+      ...(tracks ? { tracks } : {}),
+      createdAt: Date.now(),
+    },
   };
 }
 
@@ -803,7 +1069,8 @@ ${dualSkillMatrix}
 6. 多部件场景**不要**用 \`add()\` 把所有独立物件合并成一个大网格，保持各自稳定命名与材质（如 \`room_floor\` / \`house_a01\` / \`road_main\`），以便右侧视口选中和完整场景导出。
 7. 若会话中已载入外部资产（\`load("文件名.glb")\`），可直接用管道对其编辑（如 \`cut\`/\`add\`/\`move\`/\`rot\`/\`scale\`/\`mat\`），保留 \`load("...")\` 调用即可。
 8. 参考图/草图先分析轮廓、比例、特征与材质再建模，区分**可见内容、合理推断补全与尺寸估算**。
-9. 如需 \`deform\`/\`curves\`/\`uv\`/\`remesh\`/\`scene\` 高级语法，按需调用 \`inspect({ topic })\`；如需切换/补充场景规范，按需调用 \`inspect({ skill })\`。${targetSection}
+9. 如需 \`deform\`/\`curves\`/\`uv\`/\`remesh\`/\`scene\` 高级语法，按需调用 \`inspect({ topic })\`；如需切换/补充场景规范，按需调用 \`inspect({ skill })\`。
+10. **动画规则（严格按需启用）**：仅当用户**明确要求**动画、运动、旋转、往复、开合、拆解、装配、转台展示或悬浮效果时，才在模型 \`eval\` 完成后调用 \`set_animation\` 工具挂载动画（具体部件运动如扇叶旋转、翻盖开合、抽屉滑出请优先使用 \`mode: "custom"\` 并传入精确的 \`tracks\` 关键帧与零件名）；普通静态建模请求**严禁**调用 \`set_animation\`。若用户要求移除动画，调用 \`set_animation({ enabled: false })\`。${targetSection}
 
 ## 当前场景
 - 单位: \`${rec.unit}\` | 零件 (${partNames.length}):
@@ -913,6 +1180,83 @@ const SCULTA_TOOLS = [
       required: ["format"],
     },
   },
+  {
+    type: "function" as const,
+    name: "set_animation",
+    description:
+      "为当前场景配置或清除时间轴预览动画。仅在用户明确要求动画/运动/旋转/拆解/装配/开合等动态效果时调用；普通静态建模不要调用。",
+    parameters: {
+      type: "object",
+      properties: {
+        enabled: {
+          type: "boolean",
+          description: "true 启用并设置动画，false 清除当前动画。",
+        },
+        title: {
+          type: "string",
+          description: "简短中文动画标题（如：风扇旋转、外壳拆解、翻盖开合）。",
+        },
+        description: {
+          type: "string",
+          description: "可选简短动画说明。",
+        },
+        mode: {
+          type: "string",
+          description:
+            "动画模式：custom（按零件关键帧驱动真实运动）| turntable（360°转台展示）| explode（爆炸拆解）| assemble（逐件装配）| float（悬浮起伏）。",
+        },
+        duration: {
+          type: "number",
+          description: "动画总时长（秒，0.5–60）。",
+        },
+        loop: {
+          type: "boolean",
+          description: "是否循环播放（默认 true）。",
+        },
+        intensity: {
+          type: "number",
+          description: "explode 或 assemble 模式的展开幅度（0.4–2.0，默认 1）。",
+        },
+        tracks: {
+          type: "array",
+          description:
+            "mode 为 custom 时必填：关键帧列表。坐标系为 Sculta Z-up（position 为相对位移，rotation 为绕 X/Y/Z 轴角度）。",
+          items: {
+            type: "object",
+            properties: {
+              part: {
+                type: "string",
+                description: "零件名（与当前场景零件名一致；省略或填 __all__ 表示整体模型）。",
+              },
+              time: {
+                type: "number",
+                description: "关键帧时间点（秒，0..duration）。",
+              },
+              position: {
+                type: "array",
+                items: { type: "number" },
+                description: "相对位移 [dx, dy, dz]（Sculta Z-up 单位）。",
+              },
+              rotation: {
+                type: "array",
+                items: { type: "number" },
+                description: "相对旋转角度 [rx, ry, rz]（度，Sculta Z-up 轴，绕零件自身中心）。",
+              },
+              scale: {
+                description: "缩放系数（单个数字或 [sx, sy, sz]）。",
+              },
+              easing: {
+                type: "string",
+                description: "插值曲线：linear | easeInOut | easeOut | easeIn。",
+              },
+            },
+            required: ["time"],
+          },
+        },
+      },
+      required: ["enabled"],
+    },
+  },
 ];
 
 function isQuotaOrRateError(err: unknown): boolean {
@@ -1014,6 +1358,25 @@ function summarizeCallOutput(
     return {
       tool: "export",
       summary: `验证导出 .${String(args.format || "glb")} · ${String(resultObj.bytes || 0)} 字节`,
+      ok: true,
+      elapsedMs,
+    };
+  }
+  if (name === "set_animation") {
+    if (resultObj.ok === false) {
+      return {
+        tool: "animation",
+        summary: `动画配置失败：${String(resultObj.error || "参数无效")}`,
+        ok: false,
+        elapsedMs,
+      };
+    }
+    const enabled = args.enabled !== false;
+    return {
+      tool: "animation",
+      summary: enabled
+        ? `设置动画 · ${String(resultObj.title || args.title || args.mode || "已启用")}`
+        : "清除场景动画",
       ok: true,
       elapsedMs,
     };
@@ -1191,6 +1554,7 @@ async function hotReloadScultaEngine(): Promise<number> {
     unit: rec.unit,
     revision: rec.revision,
     assets: new Map(rec.assets),
+    animation: rec.animation,
     updatedAt: rec.updatedAt,
   }));
 
@@ -1216,6 +1580,9 @@ async function hotReloadScultaEngine(): Promise<number> {
         unit: snap.unit,
         revision: snap.revision,
         assets: snap.assets,
+        animation: snap.animation,
+        undoHistory: [],
+        redoHistory: [],
         updatedAt: snap.updatedAt,
       };
       syncAssetsToSession(rec);
@@ -1725,6 +2092,9 @@ app.post("/api/sculta/reset", async (req: Request, res: Response) => {
     } else {
       rec.session.tx("reset");
       rec.code = "";
+      rec.animation = null;
+      rec.undoHistory = [];
+      rec.redoHistory = [];
       rec.revision += 1;
       rec.updatedAt = Date.now();
     }
@@ -1757,18 +2127,138 @@ app.post("/api/sculta/tx", async (req: Request, res: Response) => {
     const rec = await getOrCreateSession(req);
     const action = typeof req.body?.action === "string" ? req.body.action : "";
     const tag = typeof req.body?.tag === "string" ? req.body.tag : undefined;
-    if (!["checkpoint", "rollback", "undo", "reset"].includes(action)) {
+    const compact = req.body?.compact === true;
+    const strict = typeof req.body?.strict === "boolean" ? req.body.strict : true;
+
+    const targetCode =
+      typeof req.body?.targetCode === "string" ? req.body.targetCode.replace(/^\uFEFF/, "") : undefined;
+    const targetUnit =
+      typeof req.body?.targetUnit === "string" && ALLOWED_UNITS.has(req.body.targetUnit)
+        ? req.body.targetUnit
+        : undefined;
+
+    if (!["checkpoint", "rollback", "undo", "redo", "reset"].includes(action)) {
       res.status(400).json({ error: "不支持的事务操作。" });
       return;
     }
-    const message = rec.session.tx(action as "checkpoint" | "rollback" | "undo" | "reset", tag);
-    if (action === "reset") {
-      rec.code = "";
+
+    let message = "";
+    if (action === "undo") {
+      const topUndo = rec.undoHistory[rec.undoHistory.length - 1];
+      if (topUndo && (targetCode === undefined || topUndo.code.trim() === targetCode.trim())) {
+        rec.undoHistory.pop();
+        const curCode = rec.code;
+        const curUnit = rec.unit;
+        if (topUndo.canWasmUndo) {
+          try {
+            message = rec.session.tx("undo");
+          } catch {
+            restoreSessionState(rec, topUndo.code, topUndo.unit);
+            message = "OK undo (replayed)";
+          }
+        } else {
+          restoreSessionState(rec, topUndo.code, topUndo.unit);
+          message = "OK undo (replayed)";
+        }
+        rec.redoHistory.push({
+          code: curCode,
+          unit: curUnit,
+          canWasmUndo: false,
+          redoDeltaCode: topUndo.redoDeltaCode,
+        });
+        if (rec.redoHistory.length > 40) {
+          rec.redoHistory.shift();
+        }
+        rec.code = topUndo.code;
+        rec.unit = topUndo.unit;
+      } else if (typeof targetCode === "string") {
+        const curCode = rec.code;
+        const curUnit = rec.unit;
+        const nextUnit = targetUnit || rec.unit;
+        restoreSessionState(rec, targetCode, nextUnit);
+        rec.redoHistory.push({
+          code: curCode,
+          unit: curUnit,
+          canWasmUndo: false,
+        });
+        if (rec.redoHistory.length > 40) {
+          rec.redoHistory.shift();
+        }
+        rec.code = targetCode.trim();
+        rec.unit = nextUnit;
+        message = "OK undo (synced)";
+      } else {
+        message = rec.session.tx("undo", tag);
+      }
+    } else if (action === "redo") {
+      const topRedo = rec.redoHistory[rec.redoHistory.length - 1];
+      if (topRedo && (targetCode === undefined || topRedo.code.trim() === targetCode.trim())) {
+        rec.redoHistory.pop();
+        const curCode = rec.code;
+        const curUnit = rec.unit;
+        let usedDelta = false;
+        if (topRedo.redoDeltaCode && topRedo.unit === curUnit) {
+          try {
+            const obs = rec.session.eval(topRedo.redoDeltaCode, { strict, unit: topRedo.unit });
+            if (obs.ok || !strict) {
+              usedDelta = true;
+              message = "OK redo (incremental)";
+            } else {
+              rec.session.tx("undo");
+            }
+          } catch {
+            // Fallback to full replay below
+          }
+        }
+        if (!usedDelta) {
+          restoreSessionState(rec, topRedo.code, topRedo.unit);
+          message = "OK redo (replayed)";
+        }
+        rec.undoHistory.push({
+          code: curCode,
+          unit: curUnit,
+          canWasmUndo: usedDelta,
+          redoDeltaCode: topRedo.redoDeltaCode,
+        });
+        if (rec.undoHistory.length > 40) {
+          rec.undoHistory.shift();
+        }
+        rec.code = topRedo.code;
+        rec.unit = topRedo.unit;
+      } else if (typeof targetCode === "string") {
+        const curCode = rec.code;
+        const curUnit = rec.unit;
+        const nextUnit = targetUnit || rec.unit;
+        restoreSessionState(rec, targetCode, nextUnit);
+        rec.undoHistory.push({
+          code: curCode,
+          unit: curUnit,
+          canWasmUndo: false,
+        });
+        if (rec.undoHistory.length > 40) {
+          rec.undoHistory.shift();
+        }
+        rec.code = targetCode.trim();
+        rec.unit = nextUnit;
+        message = "OK redo (synced)";
+      } else {
+        res.status(400).json({ error: "没有可重做的操作。" });
+        return;
+      }
+    } else {
+      message = rec.session.tx(action as "checkpoint" | "rollback" | "undo" | "reset", tag);
+      if (action === "reset") {
+        rec.code = "";
+        rec.animation = null;
+        rec.undoHistory = [];
+        rec.redoHistory = [];
+      }
     }
+
     syncAssetsToSession(rec);
     rec.revision += 1;
     rec.updatedAt = Date.now();
-    res.json({ message, ...buildSnapshot(rec) });
+    res.json({ message, ...buildSnapshot(rec, { compact }) });
   } catch (err) {
     res.status(500).json({ error: getErrorMessage(err) });
   }
@@ -1919,6 +2409,9 @@ app.post("/api/sculta/eval", async (req: Request, res: Response) => {
     const trimmedCode = code.trim();
     const strict = typeof req.body?.strict === "boolean" ? req.body.strict : true;
     const replace = req.body?.replace !== false;
+    const compact = req.body?.compact === true;
+    const baseCode = typeof req.body?.baseCode === "string" ? req.body.baseCode.replace(/^\uFEFF/, "") : undefined;
+    const deltaCode = typeof req.body?.deltaCode === "string" ? req.body.deltaCode.replace(/^\uFEFF/, "") : undefined;
     const requestedUnit = typeof req.body?.unit === "string" && ALLOWED_UNITS.has(req.body.unit)
       ? req.body.unit
       : rec.unit;
@@ -1938,35 +2431,56 @@ app.post("/api/sculta/eval", async (req: Request, res: Response) => {
 
     const prevCode = rec.code;
     const prevUnit = rec.unit;
+    const canIncremental =
+      !replace &&
+      Boolean(deltaCode && deltaCode.trim()) &&
+      typeof baseCode === "string" &&
+      prevCode.trim() === baseCode.trim() &&
+      requestedUnit === prevUnit;
 
-    if (replace) {
-      rec.session.tx("reset");
-      rec.session.setUnit(requestedUnit);
+    if (!canIncremental) {
+      if (replace || typeof deltaCode === "string") {
+        rec.session.tx("reset");
+        rec.session.setUnit(requestedUnit);
+      }
+      syncAssetsToSession(rec);
     }
-    syncAssetsToSession(rec);
 
+    const evalTarget = canIncremental ? deltaCode!.trim() : code;
     let obs: ScultaObservation;
     try {
-      obs = rec.session.eval(code, { strict, unit: requestedUnit });
+      obs = rec.session.eval(evalTarget, { strict, unit: requestedUnit });
     } catch (evalErr) {
-      if (replace) {
+      if (canIncremental) {
+        try {
+          rec.session.tx("undo");
+        } catch {
+          restoreSessionState(rec, prevCode, prevUnit);
+        }
+      } else if (replace || typeof deltaCode === "string") {
         restoreSessionState(rec, prevCode, prevUnit);
       }
       res.status(422).json({
         error: getErrorMessage(evalErr),
-        ...buildSnapshot(rec),
+        ...buildSnapshot(rec, { compact }),
       });
       return;
     }
 
     if (!obs.ok && strict) {
-      if (replace) {
+      if (canIncremental) {
+        try {
+          rec.session.tx("undo");
+        } catch {
+          restoreSessionState(rec, prevCode, prevUnit);
+        }
+      } else if (replace || typeof deltaCode === "string") {
         restoreSessionState(rec, prevCode, prevUnit);
       }
       res.status(422).json({
         error: obs.text || "脚本校验未通过，已自动回滚。",
         evalResult: obs,
-        ...buildSnapshot(rec),
+        ...buildSnapshot(rec, { compact }),
       });
       return;
     }
@@ -1984,14 +2498,37 @@ app.post("/api/sculta/eval", async (req: Request, res: Response) => {
     } else {
       rec.unit = requestedUnit;
     }
-    rec.code = replace ? code.trim() : `${rec.code.trim()}\n\n${code.trim()}`.trim();
+
+    const nextStoredCode = canIncremental
+      ? trimmedCode
+      : replace || typeof deltaCode === "string"
+        ? trimmedCode
+        : `${prevCode.trim()}\n\n${trimmedCode}`.trim();
+
+    if (prevCode.trim() !== nextStoredCode) {
+      rec.undoHistory.push({
+        code: prevCode,
+        unit: prevUnit,
+        canWasmUndo: canIncremental,
+        ...(canIncremental ? { redoDeltaCode: deltaCode!.trim() } : {}),
+      });
+      if (rec.undoHistory.length > 40) {
+        rec.undoHistory.shift();
+      }
+      rec.redoHistory = [];
+    }
+
+    rec.code = nextStoredCode;
+    if (replace) {
+      rec.animation = null;
+    }
     rec.revision += 1;
     rec.updatedAt = Date.now();
 
     res.json({
       evalResult: obs,
       permissiveWarning,
-      ...buildSnapshot(rec),
+      ...buildSnapshot(rec, { compact }),
     });
   } catch (err) {
     res.status(500).json({ error: getErrorMessage(err) });
@@ -2373,6 +2910,18 @@ async function handleAgentChatRequest(req: Request, res: Response, streamMode: b
       { type: "text" as const, text: contextPrefix },
     ];
 
+    const harness = new AgentTurnHarness<SceneAnimationSpec>({
+      sessionId: rec.id,
+      maxTurns: 7,
+      activeSkills: skillRouting.activeSkills,
+      initialState: {
+        code: rec.code,
+        unit: rec.unit,
+        animation: rec.animation ? { ...rec.animation } : null,
+      },
+    });
+    harnessCheckpoints.save(harness.checkpoint);
+
     let resetOccurredInTurn = false;
 
     const executeScultaToolCall = (
@@ -2405,6 +2954,7 @@ async function handleAgentChatRequest(req: Request, res: Response, streamMode: b
             const prevPartsSet = new Set(Object.keys(rec.session.inspect().parts || {}));
             const prevCode = rec.code;
             const prevUnit = rec.unit;
+            const prevAnimation = rec.animation;
             if (replace) {
               rec.session.tx("reset");
               if (unit) rec.session.setUnit(unit);
@@ -2417,6 +2967,7 @@ async function handleAgentChatRequest(req: Request, res: Response, streamMode: b
             } catch (evalErr) {
               if (replace) {
                 restoreSessionState(rec, prevCode, prevUnit);
+                rec.animation = prevAnimation;
                 resetOccurredInTurn = false;
               }
               throw evalErr;
@@ -2432,6 +2983,9 @@ async function handleAgentChatRequest(req: Request, res: Response, streamMode: b
                 resetOccurredInTurn || !rec.code.trim()
                   ? code.trim()
                   : `${rec.code.trim()}\n\n${code.trim()}`;
+              if (replace) {
+                rec.animation = null;
+              }
               resetOccurredInTurn = false;
               rec.revision += 1;
               rec.updatedAt = Date.now();
@@ -2442,6 +2996,7 @@ async function handleAgentChatRequest(req: Request, res: Response, streamMode: b
                 : partNames.filter((name) => !prevPartsSet.has(name));
             } else if (replace) {
               restoreSessionState(rec, prevCode, prevUnit);
+              rec.animation = prevAnimation;
               resetOccurredInTurn = false;
             }
             resultObj = {
@@ -2529,12 +3084,34 @@ async function handleAgentChatRequest(req: Request, res: Response, streamMode: b
             if (action === "reset") {
               resetOccurredInTurn = true;
               rec.code = "";
+              rec.animation = null;
             }
             syncAssetsToSession(rec);
             rec.revision += 1;
             rec.updatedAt = Date.now();
             sceneUpdated = true;
             resultObj = { ok: true, result: msg };
+          }
+        } else if (callName === "set_animation") {
+          const validParts = new Set(Object.keys(rec.session.inspect().parts || {}));
+          const { spec, error } = normalizeAnimationSpec(rawArgs, validParts);
+          if (error) {
+            resultObj = { ok: false, error };
+          } else {
+            rec.animation = spec;
+            rec.updatedAt = Date.now();
+            sceneUpdated = true;
+            resultObj = spec
+              ? {
+                  ok: true,
+                  enabled: true,
+                  title: spec.title,
+                  mode: spec.mode,
+                  duration: spec.duration,
+                  loop: spec.loop,
+                  trackCount: spec.tracks?.length ?? 0,
+                }
+              : { ok: true, enabled: false };
           }
         } else if (callName === "export_scene") {
           const fmtRaw = typeof rawArgs.format === "string" ? rawArgs.format.toLowerCase() : "glb";
@@ -2684,7 +3261,8 @@ async function handleAgentChatRequest(req: Request, res: Response, streamMode: b
       }
 
       let useTools = true;
-      for (let turn = 0; turn < 7; turn += 1) {
+      for (let turn = 0; turn < harness.maxTurns; turn += 1) {
+        const turnInfo = harness.enterTurn(turn);
         if (isAborted()) {
           const err = new Error("ABORTED");
           err.name = "AbortError";
@@ -2695,9 +3273,10 @@ async function handleAgentChatRequest(req: Request, res: Response, streamMode: b
             stage: "thinking",
             text:
               turn === 0
-                ? `正在请求 ${customConfig.model}（自定义网关）...`
-                : `正在验证并完善第 ${turn + 1} 轮几何结构...`,
-            turn: turn + 1,
+                ? `第 ${turnInfo.turn}/${turnInfo.maxTurns} 轮 · 正在请求 ${customConfig.model}（自定义网关）...`
+                : `第 ${turnInfo.turn}/${turnInfo.maxTurns} 轮 · 正在验证并完善几何结构...`,
+            turn: turnInfo.turn,
+            maxTurns: turnInfo.maxTurns,
             model: customConfig.model,
           });
         }
@@ -2840,24 +3419,13 @@ async function handleAgentChatRequest(req: Request, res: Response, streamMode: b
             parseError = "工具参数格式不受支持";
           }
 
+          const toolMeta = getHarnessToolMeta(callName);
           if (streamMode) {
-            const stageLabel =
-              callName === "eval"
-                ? "正在生成并校验 3D 几何体..."
-                : callName === "inspect"
-                  ? "正在检查拓扑特征与装配间隙..."
-                  : callName === "export_scene"
-                    ? "正在验证导出结果..."
-                    : "正在执行场景事务...";
             writeSseEvent(res, "status", {
-              stage:
-                callName === "eval"
-                  ? "evaluating"
-                  : callName === "inspect"
-                    ? "inspecting"
-                    : "exporting",
-              text: stageLabel,
+              stage: toolMeta.stage,
+              text: `第 ${turn + 1}/${harness.maxTurns} 轮 · ${toolMeta.statusText}`,
               turn: turn + 1,
+              maxTurns: harness.maxTurns,
               model: customConfig.model,
             });
           }
@@ -2888,6 +3456,15 @@ async function handleAgentChatRequest(req: Request, res: Response, streamMode: b
             } else if (callName === "eval" && resultObj.ok === false) {
               lastEvalError = String(resultObj.error || resultObj.text || "eval 执行未通过校验");
             }
+          }
+
+          const { harnessHint } = harness.recordToolResult(
+            callName,
+            resultObj.ok !== false,
+            sceneUpdated
+          );
+          if (harnessHint) {
+            resultObj = { ...resultObj, harnessHint };
           }
 
           const elapsedMs = Date.now() - callStart;
@@ -2927,7 +3504,8 @@ async function handleAgentChatRequest(req: Request, res: Response, streamMode: b
       let previousInteractionId: string | undefined;
       let accumulatedSteps: unknown[] = [];
 
-      for (let turn = 0; turn < 7; turn += 1) {
+      for (let turn = 0; turn < harness.maxTurns; turn += 1) {
+        const turnInfo = harness.enterTurn(turn);
         if (isAborted()) {
           const err = new Error("ABORTED");
           err.name = "AbortError";
@@ -2945,9 +3523,10 @@ async function handleAgentChatRequest(req: Request, res: Response, streamMode: b
             stage: "thinking",
             text:
               turn === 0
-                ? `正在思考方案（${modeHint} · ${activeModel}${activeThinkingLevel === "medium" ? " · 中思考" : " · 低思考"}）...`
-                : `正在验证并完善第 ${turn + 1} 轮几何结构...`,
-            turn: turn + 1,
+                ? `第 ${turnInfo.turn}/${turnInfo.maxTurns} 轮 · 正在思考方案（${modeHint} · ${activeModel}${activeThinkingLevel === "medium" ? " · 中思考" : " · 低思考"}）...`
+                : `第 ${turnInfo.turn}/${turnInfo.maxTurns} 轮 · 正在验证并完善几何结构...`,
+            turn: turnInfo.turn,
+            maxTurns: turnInfo.maxTurns,
             model: activeModel,
           });
         }
@@ -2986,19 +3565,13 @@ async function handleAgentChatRequest(req: Request, res: Response, streamMode: b
             throw err;
           }
 
+          const toolMeta = getHarnessToolMeta(call.name);
           if (streamMode) {
-            const stageLabel =
-              call.name === "eval"
-                ? "正在生成并校验 3D 几何体..."
-                : call.name === "inspect"
-                  ? "正在检查拓扑特征与装配间隙..."
-                  : call.name === "export_scene"
-                    ? "正在验证导出结果..."
-                    : "正在执行场景事务...";
             writeSseEvent(res, "status", {
-              stage: call.name === "eval" ? "evaluating" : call.name === "inspect" ? "inspecting" : "exporting",
-              text: stageLabel,
+              stage: toolMeta.stage,
+              text: `第 ${turn + 1}/${harness.maxTurns} 轮 · ${toolMeta.statusText}`,
               turn: turn + 1,
+              maxTurns: harness.maxTurns,
               model: activeModel,
             });
           }
@@ -3008,14 +3581,21 @@ async function handleAgentChatRequest(req: Request, res: Response, streamMode: b
           if (call.name === "eval") {
             evalAttemptCount += 1;
           }
-          const { resultObj, sceneUpdated, newParts, diffText } = executeScultaToolCall(
-            call.name,
-            rawArgs
-          );
+          const execRes = executeScultaToolCall(call.name, rawArgs);
+          const { sceneUpdated, newParts, diffText } = execRes;
+          let resultObj = execRes.resultObj;
           if (sceneUpdated) {
             anySceneUpdated = true;
           } else if (call.name === "eval" && resultObj.ok === false) {
             lastEvalError = String(resultObj.error || resultObj.text || "eval 执行未通过校验");
+          }
+          const { harnessHint } = harness.recordToolResult(
+            call.name,
+            resultObj.ok !== false,
+            sceneUpdated
+          );
+          if (harnessHint) {
+            resultObj = { ...resultObj, harnessHint };
           }
 
           const elapsedMs = Date.now() - callStart;
@@ -3081,10 +3661,26 @@ async function handleAgentChatRequest(req: Request, res: Response, streamMode: b
       }
     }
 
+    const harnessSummary = harness.buildSummary(false);
+    if (!harnessSummary.sceneUpdated) {
+      harnessCheckpoints.remove(harness.checkpoint.id);
+    } else if (harness.checkpoint.code.trim() !== rec.code.trim()) {
+      rec.undoHistory.push({
+        code: harness.checkpoint.code,
+        unit: harness.checkpoint.unit,
+        canWasmUndo: false,
+      });
+      if (rec.undoHistory.length > 40) {
+        rec.undoHistory.shift();
+      }
+      rec.redoHistory = [];
+    }
+
     const quotaSnapshot = getModelQuotaSnapshot();
     const payload = {
       reply: finalReply,
       toolTrace,
+      harness: harnessSummary,
       model: activeModel,
       thinkingLevel: activeThinkingLevel,
       fallbackUsed,
@@ -3140,12 +3736,557 @@ async function handleAgentChatRequest(req: Request, res: Response, streamMode: b
   }
 }
 
+async function handleBobAgentChatRequest(req: Request, res: Response, streamMode: boolean) {
+  const startAll = Date.now();
+  const abortController = new AbortController();
+  let streamCompleted = false;
+  let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
+  const isAborted = () =>
+    abortController.signal.aborted || (streamMode && !streamCompleted && (res.writableEnded || res.destroyed));
+
+  if (streamMode) {
+    res.status(200);
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.setHeader("X-Accel-Buffering", "no");
+    if (typeof res.flushHeaders === "function") {
+      res.flushHeaders();
+    }
+    res.on("close", () => {
+      if (!streamCompleted && !res.writableEnded) {
+        abortController.abort();
+      }
+    });
+    writeSseKeepalive(res);
+    keepaliveTimer = setInterval(() => {
+      if (streamCompleted || res.writableEnded || res.destroyed) {
+        if (keepaliveTimer) {
+          clearInterval(keepaliveTimer);
+          keepaliveTimer = null;
+        }
+        return;
+      }
+      writeSseKeepalive(res);
+    }, 4000);
+  }
+
+  const cleanupKeepalive = () => {
+    if (keepaliveTimer) {
+      clearInterval(keepaliveTimer);
+      keepaliveTimer = null;
+    }
+  };
+
+  const sendError = (status: number, error: string) => {
+    if (streamMode) {
+      streamCompleted = true;
+      cleanupKeepalive();
+      if (!abortController.signal.aborted && !res.writableEnded) {
+        writeSseEvent(res, "error", { status, error, quota: getModelQuotaSnapshot() });
+        res.end();
+      }
+    } else {
+      res.status(status).json({ error, quota: getModelQuotaSnapshot() });
+    }
+  };
+
+  let activeModel = DEFAULT_MODEL;
+  let activeThinkingLevel: "low" | "medium" | "minimal" | undefined = DEFAULT_THINKING_LEVEL;
+  let isCustomProviderRequest = false;
+  const toolTrace: ToolTraceEntry[] = [];
+
+  try {
+    // Hibernate Sculta and wake Bob exclusively
+    hibernateSculta();
+    bobEngine.wake();
+    activeModelingEngine = "bob";
+
+    const sessionId = extractSessionId(req);
+    const rec = bobEngine.getOrCreateSession(sessionId);
+    const bobCheckpoint = bobEngine.saveCheckpoint(sessionId, rec.code);
+
+    const message = typeof req.body?.message === "string" ? req.body.message.trim() : "";
+    const requestedModel = typeof req.body?.model === "string" ? req.body.model : DEFAULT_MODEL;
+    activeModel = ALLOWED_MODELS.has(requestedModel) ? requestedModel : DEFAULT_MODEL;
+    const requestedThinking = typeof req.body?.thinkingLevel === "string" ? req.body.thinkingLevel : "";
+    const normalizedThinking: "low" | "medium" | "minimal" = ALLOWED_THINKING_LEVELS.has(requestedThinking)
+      ? (requestedThinking as "low" | "medium" | "minimal")
+      : activeModel === "gemini-3.5-flash-lite"
+        ? "minimal"
+        : DEFAULT_THINKING_LEVEL;
+    activeThinkingLevel =
+      activeModel === "gemini-4-hydrogen" && normalizedThinking === "minimal"
+        ? "low"
+        : normalizedThinking;
+    const defaultStrict = typeof req.body?.strict === "boolean" ? req.body.strict : true;
+
+    const rawImages = Array.isArray(req.body?.images) ? req.body.images : [];
+    const validImages: Array<{ type: "image"; mime_type: string; data: string }> = [];
+    if (rawImages.length > MAX_IMAGES_PER_REQUEST) {
+      sendError(400, `单次最多支持附加 ${MAX_IMAGES_PER_REQUEST} 张图片。`);
+      return;
+    }
+    for (const img of rawImages as Array<{ mimeType?: unknown; data?: unknown }>) {
+      if (!img || typeof img.mimeType !== "string" || typeof img.data !== "string") continue;
+      const mimeType = img.mimeType.trim().toLowerCase();
+      if (!ALLOWED_IMAGE_MIMES.has(mimeType)) continue;
+      const base64Data = img.data.replace(/^data:[^;]+;base64,/, "").replace(/\s+/g, "");
+      if (base64Data && base64Data.length <= MAX_IMAGE_BASE64_CHARS) {
+        validImages.push({ type: "image", mime_type: mimeType, data: base64Data });
+      }
+    }
+
+    if (!message && validImages.length === 0) {
+      sendError(400, "请输入建模指令或粘贴参考图片。");
+      return;
+    }
+
+    const rawCustomProvider =
+      req.body?.customProvider && typeof req.body.customProvider === "object"
+        ? (req.body.customProvider as {
+            provider?: unknown;
+            baseUrl?: unknown;
+            model?: unknown;
+            apiKey?: unknown;
+            supportsVision?: unknown;
+            allowLocal?: unknown;
+          })
+        : null;
+
+    let customConfig: {
+      provider: string;
+      baseUrl: string;
+      model: string;
+      apiKey: string;
+      supportsVision: boolean;
+    } | null = null;
+
+    if (rawCustomProvider) {
+      const providerId =
+        typeof rawCustomProvider.provider === "string" ? rawCustomProvider.provider.trim() : "custom";
+      const modelName =
+        typeof rawCustomProvider.model === "string" ? rawCustomProvider.model.trim() : "";
+      const apiKey =
+        typeof rawCustomProvider.apiKey === "string" ? rawCustomProvider.apiKey.trim() : "";
+      const urlCheck = normalizeAndValidateProviderUrl(
+        rawCustomProvider.baseUrl,
+        providerId,
+        rawCustomProvider.allowLocal === true
+      );
+      if (!urlCheck.ok) {
+        sendError(400, urlCheck.error);
+        return;
+      }
+      if (!modelName) {
+        sendError(400, "请先在「模型与环境设置」中填写模型名称。");
+        return;
+      }
+      customConfig = {
+        provider: providerId,
+        baseUrl: urlCheck.baseUrl,
+        model: modelName,
+        apiKey,
+        supportsVision: rawCustomProvider.supportsVision !== false,
+      };
+      activeModel = modelName;
+      activeThinkingLevel = undefined;
+      isCustomProviderRequest = true;
+    }
+
+    const aiClient = customConfig ? null : getAiClient();
+    const specText = await bobEngine.getSpec().catch(() => "");
+    const systemInstruction = bobEngine.buildSystemInstruction(rec, specText, validImages.length > 0);
+    const effectiveMessage =
+      message ||
+      (validImages.length === 1
+        ? "请分析这张参考图片，并使用 Bob-Pipe 构建对应的 3D 模型。"
+        : `请综合分析这 ${validImages.length} 张参考图片，并使用 Bob-Pipe 构建对应的 3D 模型。`);
+
+    const historyRaw = Array.isArray(req.body?.history) ? (req.body.history as unknown[]) : [];
+    const historyItems = historyRaw
+      .slice(-4)
+      .filter(
+        (item): item is { role: string; text: string } =>
+          Boolean(
+            item &&
+              typeof item === "object" &&
+              typeof (item as { role?: unknown }).role === "string" &&
+              typeof (item as { text?: unknown }).text === "string" &&
+              (item as { text: string }).text.trim()
+          )
+      )
+      .map((item) => ({
+        role: item.role === "assistant" ? "assistant" : "user",
+        text: item.text.slice(0, 600),
+      }));
+
+    const contextPrefix =
+      historyItems.length > 0
+        ? `最近对话上下文：\n${historyItems
+            .map((h) => `${h.role === "user" ? "用户" : "助手"}: ${h.text}`)
+            .join("\n")}\n\n当前指令：${effectiveMessage}`
+        : effectiveMessage;
+
+    const harness = new AgentTurnHarness<null>({
+      sessionId,
+      maxTurns: 7,
+      activeSkills: ["bob"],
+      initialState: { code: rec.code, unit: "m", animation: null },
+    });
+
+    let finalReply = "";
+    let anySceneUpdated = false;
+
+    const runBobTool = async (
+      callName: string,
+      rawArgs: Record<string, unknown>,
+      turnInfo?: { turn: number; maxTurns: number }
+    ) => {
+      const toolMeta = getHarnessToolMeta(callName);
+      if (streamMode) {
+        writeSseEvent(res, "status", {
+          stage: toolMeta.stage,
+          text: toolMeta.statusText,
+          tool: callName,
+          ...(turnInfo ? { turn: turnInfo.turn, maxTurns: turnInfo.maxTurns } : {}),
+        });
+      }
+      const t0 = Date.now();
+      const execResult = await bobEngine.executeToolCall(rec, callName, rawArgs, {
+        strict: defaultStrict,
+        signal: abortController.signal,
+      });
+      const elapsedMs = Date.now() - t0;
+      const trace: ToolTraceEntry = {
+        tool: callName,
+        summary: execResult.summary,
+        ok: execResult.ok,
+        elapsedMs,
+      };
+      toolTrace.push(trace);
+      if (execResult.mutatedScene) {
+        anySceneUpdated = true;
+      }
+      const { harnessHint } = harness.recordToolResult(
+        callName === "bob_eval" ? "eval" : callName,
+        execResult.ok,
+        execResult.mutatedScene
+      );
+      if (streamMode) {
+        writeSseEvent(res, "tool", trace);
+        if (execResult.mutatedScene || callName === "bob_render") {
+          writeSseEvent(res, "bob_snapshot", bobEngine.buildSnapshot(rec));
+        }
+      }
+      return harnessHint ? { ...execResult.result, _harnessHint: harnessHint } : execResult.result;
+    };
+
+    if (customConfig) {
+      const oaiMessages: Array<Record<string, unknown>> = [
+        { role: "system", content: systemInstruction },
+      ];
+      if (validImages.length > 0 && customConfig.supportsVision) {
+        oaiMessages.push({
+          role: "user",
+          content: [
+            { type: "text", text: contextPrefix },
+            ...validImages.map((img) => ({
+              type: "image_url",
+              image_url: { url: `data:${img.mime_type};base64,${img.data}` },
+            })),
+          ],
+        });
+      } else {
+        oaiMessages.push({ role: "user", content: contextPrefix });
+      }
+
+      for (let turn = 0; turn < harness.maxTurns; turn += 1) {
+        const turnInfo = harness.enterTurn(turn);
+        if (isAborted()) break;
+        if (streamMode) {
+          writeSseEvent(res, "status", {
+            stage: "thinking",
+            text: `第 ${turnInfo.turn}/${turnInfo.maxTurns} 轮 · Bob 引擎思考中 (${customConfig.model})...`,
+            turn: turnInfo.turn,
+            maxTurns: turnInfo.maxTurns,
+            model: customConfig.model,
+          });
+        }
+        const response = await fetchWithTimeout(
+          `${customConfig.baseUrl}/chat/completions`,
+          {
+            method: "POST",
+            headers: buildProviderHeaders(customConfig.apiKey),
+            body: JSON.stringify({
+              model: customConfig.model,
+              messages: oaiMessages,
+              tools: OPENAI_BOB_TOOLS,
+              tool_choice: "auto",
+              stream: false,
+            }),
+          },
+          120_000,
+          abortController.signal
+        );
+        const rawText = await response.text();
+        if (!response.ok) {
+          throw new Error(formatProviderHttpError(response.status, rawText));
+        }
+        const completion = JSON.parse(rawText) as {
+          choices?: Array<{
+            message?: {
+              content?: string | Array<{ type?: string; text?: string }> | null;
+              tool_calls?: Array<{
+                id?: string;
+                function?: { name?: string; arguments?: unknown };
+              }>;
+            };
+          }>;
+        };
+        const msg = completion?.choices?.[0]?.message;
+        const toolCalls = Array.isArray(msg?.tool_calls) ? msg.tool_calls : [];
+        const textContent =
+          typeof msg?.content === "string"
+            ? msg.content
+            : Array.isArray(msg?.content)
+              ? msg.content.map((c) => (typeof c.text === "string" ? c.text : "")).join("")
+              : "";
+        if (toolCalls.length === 0) {
+          finalReply = textContent.trim();
+          break;
+        }
+        oaiMessages.push({
+          role: "assistant",
+          content: msg?.content ?? null,
+          tool_calls: toolCalls,
+        });
+        for (const tc of toolCalls) {
+          const name = tc.function?.name || "";
+          let args: Record<string, unknown> = {};
+          if (typeof tc.function?.arguments === "string") {
+            try {
+              args = JSON.parse(tc.function.arguments) as Record<string, unknown>;
+            } catch {
+              args = {};
+            }
+          } else if (tc.function?.arguments && typeof tc.function.arguments === "object") {
+            args = tc.function.arguments as Record<string, unknown>;
+          }
+          const resultObj = await runBobTool(name, args, turnInfo);
+          oaiMessages.push({
+            role: "tool",
+            tool_call_id: tc.id || `call_${Date.now()}`,
+            content: JSON.stringify(resultObj),
+          });
+        }
+      }
+    } else if (aiClient) {
+      const initialInput: Array<Record<string, unknown>> =
+        validImages.length > 0
+          ? [
+              { type: "text", text: contextPrefix },
+              ...validImages.map((img) => ({
+                type: "image",
+                mime_type: img.mime_type,
+                data: img.data,
+              })),
+            ]
+          : [{ type: "text", text: contextPrefix }];
+
+      let previousInteractionId: string | undefined;
+      let nextInput: unknown = initialInput;
+      let accumulatedSteps: unknown[] = [];
+
+      for (let turn = 0; turn < harness.maxTurns; turn += 1) {
+        const turnInfo = harness.enterTurn(turn);
+        if (isAborted()) break;
+        if (streamMode) {
+          writeSseEvent(res, "status", {
+            stage: "thinking",
+            text: `第 ${turnInfo.turn}/${turnInfo.maxTurns} 轮 · Bob 引擎思考中 (${activeModel})...`,
+            turn: turnInfo.turn,
+            maxTurns: turnInfo.maxTurns,
+            model: activeModel,
+          });
+        }
+        const interaction = await aiClient.interactions.create({
+          model: activeModel,
+          ...(previousInteractionId ? { previous_interaction_id: previousInteractionId } : {}),
+          system_instruction: systemInstruction,
+          input: nextInput as Parameters<typeof aiClient.interactions.create>[0]["input"],
+          tools: GEMINI_BOB_TOOLS,
+          ...(activeThinkingLevel
+            ? { generation_config: { thinking_level: activeThinkingLevel } }
+            : {}),
+        });
+        recordModelSuccess(activeModel, interaction);
+
+        const steps = Array.isArray(interaction.steps) ? interaction.steps : [];
+        const fnCalls = steps.filter(
+          (step): step is Extract<(typeof steps)[number], { type: "function_call" }> =>
+            step.type === "function_call"
+        );
+
+        if (fnCalls.length === 0) {
+          finalReply = interaction.output_text?.trim() || "";
+          break;
+        }
+
+        const resultSteps: Array<{
+          type: "function_result";
+          call_id: string;
+          name: string;
+          result: string;
+        }> = [];
+        for (const call of fnCalls) {
+          if (isAborted()) break;
+          const resultObj = await runBobTool(
+            call.name,
+            (call.arguments || {}) as Record<string, unknown>,
+            turnInfo
+          );
+          const serialized = JSON.stringify(resultObj);
+          const maxLen = call.name === "bob_spec" ? 12000 : 2800;
+          resultSteps.push({
+            type: "function_result",
+            call_id: call.id,
+            name: call.name,
+            result: serialized.length > maxLen ? `${serialized.slice(0, maxLen)}...` : serialized,
+          });
+        }
+
+        if (turn === 0) {
+          accumulatedSteps = [
+            { type: "user_input", content: initialInput },
+            ...steps,
+            ...resultSteps,
+          ];
+        } else {
+          accumulatedSteps = [...accumulatedSteps, ...steps, ...resultSteps];
+        }
+
+        if (interaction.id) {
+          previousInteractionId = interaction.id;
+          nextInput = resultSteps;
+        } else {
+          previousInteractionId = undefined;
+          nextInput = accumulatedSteps;
+        }
+      }
+    }
+
+    const baseSummary = harness.buildSummary(isAborted());
+    const payload = {
+      reply: finalReply || (anySceneUpdated ? "已使用 Bob 引擎完成建模并更新视口。" : "Bob 引擎已完成响应。"),
+      engine: "bob" as const,
+      model: activeModel,
+      fallbackUsed: false,
+      elapsedMs: Date.now() - startAll,
+      toolTrace,
+      harness: {
+        ...baseSummary,
+        checkpointId: anySceneUpdated ? bobCheckpoint.id : undefined,
+      },
+      bobSnapshot: bobEngine.buildSnapshot(rec),
+      quota: getModelQuotaSnapshot(),
+    };
+
+    if (streamMode) {
+      streamCompleted = true;
+      cleanupKeepalive();
+      if (!abortController.signal.aborted && !res.writableEnded) {
+        writeSseEvent(res, "done", payload);
+        res.end();
+      }
+    } else {
+      res.json(payload);
+    }
+  } catch (err) {
+    if (isAbortError(err)) {
+      cleanupKeepalive();
+      return;
+    }
+    if (isCustomProviderRequest) {
+      sendError(500, getErrorMessage(err));
+      return;
+    }
+    recordModelError(activeModel, err);
+    const formatted = formatGeminiError(err);
+    sendError(formatted.status, formatted.message);
+  } finally {
+    cleanupKeepalive();
+  }
+}
+
 app.post("/api/agent/chat", async (req: Request, res: Response) => {
+  if (req.body?.engine === "bob") {
+    await handleBobAgentChatRequest(req, res, false);
+    return;
+  }
   await handleAgentChatRequest(req, res, false);
 });
 
 app.post("/api/agent/chat/stream", async (req: Request, res: Response) => {
+  if (req.body?.engine === "bob") {
+    await handleBobAgentChatRequest(req, res, true);
+    return;
+  }
   await handleAgentChatRequest(req, res, true);
+});
+
+app.post("/api/agent/rollback", async (req: Request, res: Response) => {
+  try {
+    const rec = await getOrCreateSession(req);
+    const checkpointId =
+      typeof req.body?.checkpointId === "string" ? req.body.checkpointId.trim() : "";
+    if (!checkpointId) {
+      res.status(400).json({ error: "缺少 checkpointId 参数。" });
+      return;
+    }
+    const ckpt = harnessCheckpoints.get(checkpointId, rec.id);
+    if (!ckpt) {
+      res.status(404).json({ error: "未找到对应的轮次检查点（可能已过期或会话已重置）。" });
+      return;
+    }
+    const prevCode = rec.code;
+    const prevUnit = rec.unit;
+    restoreSessionState(rec, ckpt.code, ckpt.unit);
+    rec.code = ckpt.code.trim();
+    rec.unit = ckpt.unit;
+    if (prevCode.trim() !== rec.code) {
+      rec.undoHistory.push({
+        code: prevCode,
+        unit: prevUnit,
+        canWasmUndo: false,
+      });
+      if (rec.undoHistory.length > 40) {
+        rec.undoHistory.shift();
+      }
+      rec.redoHistory = [];
+    }
+    rec.animation = ckpt.animation ? { ...ckpt.animation } : null;
+    rec.revision += 1;
+    rec.updatedAt = Date.now();
+    res.json({ ok: true, ...buildSnapshot(rec) });
+  } catch (err) {
+    res.status(500).json({ error: getErrorMessage(err) });
+  }
+});
+
+// Register independent Bob engine & engine-switcher routes
+registerBobRoutes(app, {
+  getActiveEngine: () => activeModelingEngine,
+  setActiveEngine: (engine) => {
+    activeModelingEngine = engine;
+  },
+  hibernateSculta,
+  wakeSculta,
+  getScultaRuntimeInfo: () => ({
+    state: scultaSleeping ? "sleeping" : "active",
+    version: scultaPackageVersion,
+    sessionCount: scultaSleeping ? sleepingScultaSnapshots.size : sessions.size,
+  }),
 });
 
 // Vite dev middleware or production static assets

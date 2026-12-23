@@ -2,6 +2,7 @@ import type {
   ChatImage,
   ChatMessage,
   ChatThread,
+  ModelingEngine,
   ScultaUnit,
   ToolTraceEntry,
 } from "../types";
@@ -20,6 +21,8 @@ export interface ProjectBackupPayload {
   version: typeof BACKUP_VERSION;
   exportedAt: string;
   scriptCode: string;
+  engine?: ModelingEngine;
+  bobCode?: string;
   unit: ScultaUnit;
   strictMode: boolean;
   modelPresetId?: string;
@@ -29,8 +32,11 @@ export interface ProjectBackupPayload {
 
 export interface ParsedProjectBackup {
   exportedAt?: string;
+  engine?: ModelingEngine;
   hasScriptCode: boolean;
   scriptCode: string;
+  hasBobCode: boolean;
+  bobCode: string;
   unit?: ScultaUnit;
   strictMode?: boolean;
   modelPresetId?: string;
@@ -160,6 +166,8 @@ export function createProjectBackup(params: {
   activeThreadId: string;
   activeMessages: ChatMessage[];
   scriptCode: string;
+  engine?: ModelingEngine;
+  bobCode?: string;
   unit: ScultaUnit;
   strictMode: boolean;
   modelPresetId?: string;
@@ -191,7 +199,11 @@ export function createProjectBackup(params: {
     format: BACKUP_FORMAT,
     version: BACKUP_VERSION,
     exportedAt: new Date().toISOString(),
+    ...(params.engine ? { engine: params.engine } : {}),
     scriptCode: params.scriptCode,
+    ...(typeof params.bobCode === "string" && params.bobCode.trim()
+      ? { bobCode: params.bobCode }
+      : {}),
     unit: normalizeUnit(params.unit) || "mm",
     strictMode: Boolean(params.strictMode),
     ...(params.modelPresetId ? { modelPresetId: params.modelPresetId } : {}),
@@ -202,7 +214,8 @@ export function createProjectBackup(params: {
 
 export function downloadProjectBackup(payload: ProjectBackupPayload): string {
   const datePart = payload.exportedAt.slice(0, 10) || new Date().toISOString().slice(0, 10);
-  const filename = `sculta-project-backup-${datePart}.json`;
+  const prefix = payload.engine === "bob" ? "Bob" : "sculta";
+  const filename = `${prefix}-project-backup-${datePart}.json`;
   const json = JSON.stringify(payload, null, 2);
   const blob = new Blob([json], { type: "application/json;charset=utf-8" });
   const url = URL.createObjectURL(blob);
@@ -243,12 +256,15 @@ export function parseProjectBackup(rawText: string): ParsedProjectBackup {
 
   const hasThreads = Array.isArray(parsed.threads);
   const hasScriptCode = typeof parsed.scriptCode === "string";
+  const hasBobCode = typeof parsed.bobCode === "string";
+  const engine: ModelingEngine | undefined =
+    parsed.engine === "bob" || parsed.engine === "sculta" ? parsed.engine : undefined;
 
-  if (!hasThreads && !hasScriptCode) {
+  if (!hasThreads && !hasScriptCode && !hasBobCode) {
     throw new Error(
       en
-        ? "No chat history or Sculta script found in the backup file."
-        : "备份文件中未找到对话历史或 Sculta 脚本数据。",
+        ? "No chat history or modeling script found in the backup file."
+        : "备份文件中未找到对话历史或建模脚本数据。",
     );
   }
 
@@ -261,8 +277,11 @@ export function parseProjectBackup(rawText: string): ParsedProjectBackup {
 
   return {
     exportedAt: typeof parsed.exportedAt === "string" ? parsed.exportedAt : undefined,
+    engine,
     hasScriptCode,
     scriptCode: hasScriptCode ? (parsed.scriptCode as string) : "",
+    hasBobCode,
+    bobCode: hasBobCode ? (parsed.bobCode as string) : "",
     unit: normalizeUnit(parsed.unit),
     strictMode: typeof parsed.strictMode === "boolean" ? parsed.strictMode : undefined,
     modelPresetId:

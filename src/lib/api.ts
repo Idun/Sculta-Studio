@@ -1,5 +1,6 @@
 import { isEnglishLocale } from "./i18n";
 import type {
+  AgentHarnessSummary,
   ModelQuotaSnapshot,
   ProviderPresetId,
   RenderView,
@@ -103,6 +104,9 @@ export function evalScript(params: {
   strict?: boolean;
   unit?: ScultaUnit | string;
   replace?: boolean;
+  baseCode?: string;
+  deltaCode?: string;
+  compact?: boolean;
 }): Promise<StudioSnapshot & { permissiveWarning?: string }> {
   return apiFetch<StudioSnapshot & { permissiveWarning?: string }>("/api/sculta/eval", {
     method: "POST",
@@ -111,19 +115,20 @@ export function evalScript(params: {
 }
 
 export function runTx(
-  action: "checkpoint" | "rollback" | "undo" | "reset",
-  tag?: string
+  action: "checkpoint" | "rollback" | "undo" | "redo" | "reset",
+  tag?: string,
+  options?: { strict?: boolean; compact?: boolean; targetCode?: string; targetUnit?: string }
 ): Promise<StudioSnapshot & { message: string }> {
   return apiFetch<StudioSnapshot & { message: string }>("/api/sculta/tx", {
     method: "POST",
-    body: JSON.stringify({ action, tag }),
-  });
-}
-
-export function loadPreset(presetId: string): Promise<StudioSnapshot> {
-  return apiFetch<StudioSnapshot>("/api/sculta/reset", {
-    method: "POST",
-    body: JSON.stringify({ presetId }),
+    body: JSON.stringify({
+      action,
+      tag,
+      ...(options?.strict !== undefined ? { strict: options.strict } : {}),
+      ...(options?.compact !== undefined ? { compact: options.compact } : {}),
+      ...(typeof options?.targetCode === "string" ? { targetCode: options.targetCode } : {}),
+      ...(typeof options?.targetUnit === "string" ? { targetUnit: options.targetUnit } : {}),
+    }),
   });
 }
 
@@ -186,6 +191,7 @@ export function testProviderConnection(
 export interface AgentChatResponse {
   reply: string;
   toolTrace: ToolTraceEntry[];
+  harness?: AgentHarnessSummary;
   model: string;
   fallbackUsed?: boolean;
   elapsedMs: number;
@@ -195,26 +201,22 @@ export interface AgentChatResponse {
   activeSkills?: string[];
 }
 
-export function sendAgentMessage(params: {
-  message: string;
-  images?: Array<{ mimeType: string; data: string; name?: string }>;
-  history: Array<{ role: "user" | "assistant"; text: string }>;
-  model: string;
-  thinkingLevel?: "low" | "medium" | "minimal";
-  strict: boolean;
-  selectedPart?: string | null;
-  targetParts?: string[];
-  customProvider?: CustomProviderRequestPayload;
-}): Promise<AgentChatResponse> {
-  return apiFetch<AgentChatResponse>("/api/agent/chat", {
+export function rollbackAgentCheckpoint(checkpointId: string): Promise<StudioSnapshot & { ok: boolean }> {
+  return apiFetch<StudioSnapshot & { ok: boolean }>("/api/agent/rollback", {
     method: "POST",
-    body: JSON.stringify(params),
+    body: JSON.stringify({ checkpointId }),
   });
 }
 
 export interface StreamAgentCallbacks {
   signal?: AbortSignal;
-  onStatus?: (payload: { stage: string; text: string; turn: number; model: string }) => void;
+  onStatus?: (payload: {
+    stage: string;
+    text: string;
+    turn: number;
+    maxTurns?: number;
+    model: string;
+  }) => void;
   onTrace?: (entry: ToolTraceEntry) => void;
   onSnapshot?: (payload: {
     snapshot: StudioSnapshot;
@@ -303,7 +305,9 @@ export async function streamAgentMessage(
     }
 
     if (eventName === "status") {
-      callbacks.onStatus?.(parsed as { stage: string; text: string; turn: number; model: string });
+      callbacks.onStatus?.(
+        parsed as { stage: string; text: string; turn: number; maxTurns?: number; model: string }
+      );
     } else if (eventName === "trace" && parsed.entry) {
       callbacks.onTrace?.(parsed.entry as ToolTraceEntry);
     } else if (eventName === "snapshot" && parsed.snapshot) {

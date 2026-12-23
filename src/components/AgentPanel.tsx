@@ -23,14 +23,17 @@ import { formatCardHost, getProviderPreset, getProviderPresetText, isValidCustom
 import { isEnglishLocale, useI18n } from "../lib/i18n";
 import { LanguageToggle } from "./LanguageToggle";
 import { MarkdownMessage } from "./MarkdownMessage";
+import { ModelingProgressBar } from "./ModelingProgressBar";
 import type {
   ActiveModelSource,
+  AgentHarnessSummary,
   ChatImage,
   ChatMessage,
   ChatThread,
   CustomApiCard,
   ModelQuotaInfo,
   ModelQuotaSnapshot,
+  ModelingProgressState,
   ScultaInvariants,
   ToolTraceEntry,
 } from "../types";
@@ -66,11 +69,14 @@ interface AgentPanelProps {
   onRecallMessage?: (messageId: string) => void;
   onStop?: () => void;
   streamingStatus?: string | null;
+  modelingProgress?: ModelingProgressState | null;
   liveToolTrace?: ToolTraceEntry[];
   modelQuota?: ModelQuotaSnapshot | null;
   loadingQuota?: boolean;
   onRefreshQuota?: () => void;
+  onRollbackCheckpoint?: (checkpointId: string) => void;
   onCollapse?: () => void;
+  engine?: "sculta" | "bob";
 }
 
 function formatThreadTime(ts: number, isEn: boolean): string {
@@ -828,9 +834,15 @@ function extractPromptMentions(text: string): string[] {
 
 function ToolTraceList({
   trace,
+  harness,
+  onRollbackCheckpoint,
+  rollbackDisabled = false,
   defaultExpanded = false,
 }: {
   trace: ToolTraceEntry[];
+  harness?: AgentHarnessSummary;
+  onRollbackCheckpoint?: (checkpointId: string) => void;
+  rollbackDisabled?: boolean;
   defaultExpanded?: boolean;
 }) {
   const { t } = useI18n();
@@ -841,33 +853,57 @@ function ToolTraceList({
 
   return (
     <div className="mt-2 border border-[#E5E7EB] rounded-lg bg-[#FAFAFB] overflow-hidden">
-      <button
-        type="button"
-        onClick={() => setExpanded((v) => !v)}
-        className="w-full flex items-center justify-between gap-2 px-3 py-2 text-[11.5px] text-[#4B5563] hover:text-[#111827] hover:bg-[#F3F4F6] transition-colors"
-      >
-        <span className="flex items-center gap-1.5 min-w-0">
-          {expanded ? (
-            <QiChevronDown size={14} optical className="shrink-0" />
-          ) : (
-            <QiChevronRight size={14} optical className="shrink-0" />
-          )}
-          {allOk ? (
-            <QiCircleCheck size={14} optical className="text-[#0F766E] shrink-0" />
-          ) : (
-            <QiTriangleWarning size={14} optical className="text-[#B45309] shrink-0" />
-          )}
-          <span className="truncate font-medium">
-            {t(
-              `执行了 ${trace.length} 次 Sculta 工具调用`,
-              `Ran ${trace.length} Sculta tool call${trace.length === 1 ? "" : "s"}`,
+      <div className="flex items-center justify-between gap-1 px-3 py-2">
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          className="flex-1 flex items-center justify-between gap-2 text-[11.5px] text-[#4B5563] hover:text-[#111827] transition-colors min-w-0 text-left"
+        >
+          <span className="flex items-center gap-1.5 min-w-0">
+            {expanded ? (
+              <QiChevronDown size={14} optical className="shrink-0" />
+            ) : (
+              <QiChevronRight size={14} optical className="shrink-0" />
+            )}
+            {allOk ? (
+              <QiCircleCheck size={14} optical className="text-[#0F766E] shrink-0" />
+            ) : (
+              <QiTriangleWarning size={14} optical className="text-[#B45309] shrink-0" />
+            )}
+            <span className="truncate font-medium">
+              {t(
+                `执行了 ${trace.length} 次 Sculta 工具调用`,
+                `Ran ${trace.length} Sculta tool call${trace.length === 1 ? "" : "s"}`,
+              )}
+            </span>
+            {harness && (
+              <span className="px-1.5 py-0.5 rounded bg-[#EEF0F3] text-[10px] font-mono text-[#4B5563] shrink-0 tabular-nums">
+                {t(`${harness.turnsUsed} 轮`, `${harness.turnsUsed}T`)}
+              </span>
+            )}
+            {harness?.autoRecovered && (
+              <span className="px-1.5 py-0.5 rounded bg-[#0F766E]/10 text-[10px] font-medium text-[#0F766E] shrink-0">
+                {t("自修复", "Recovered")}
+              </span>
             )}
           </span>
-        </span>
-        <span className="font-mono text-[11px] text-[#6B7280] tabular-nums whitespace-nowrap shrink-0">
-          {totalMs} ms
-        </span>
-      </button>
+          <span className="font-mono text-[11px] text-[#6B7280] tabular-nums whitespace-nowrap shrink-0">
+            {totalMs} ms
+          </span>
+        </button>
+        {harness?.checkpointId && onRollbackCheckpoint && (
+          <button
+            type="button"
+            disabled={rollbackDisabled}
+            onClick={() => onRollbackCheckpoint(harness.checkpointId!)}
+            className="ml-1.5 px-1.5 py-0.5 rounded border border-[#E5E7EB] bg-white hover:bg-[#F3F4F6] text-[10.5px] font-medium text-[#4B5563] hover:text-[#111827] transition-colors inline-flex items-center gap-1 shrink-0 disabled:opacity-45 disabled:cursor-not-allowed"
+            title={t("回滚到此轮建模前的检查点", "Revert to the checkpoint before this turn")}
+          >
+            <QiRotateCcw size={11} optical />
+            <span>{t("回滚", "Revert")}</span>
+          </button>
+        )}
+      </div>
 
       {expanded && (
         <div className="border-t border-[#E5E7EB] divide-y divide-[#EEF0F3]">
@@ -926,11 +962,14 @@ export function AgentPanel({
   onRecallMessage,
   onStop,
   streamingStatus = null,
+  modelingProgress = null,
   liveToolTrace = [],
   modelQuota = null,
   loadingQuota = false,
   onRefreshQuota,
+  onRollbackCheckpoint,
   onCollapse,
+  engine = "sculta",
 }: AgentPanelProps) {
   const { isEn, t } = useI18n();
   const [attachError, setAttachError] = useState<string | null>(null);
@@ -1423,13 +1462,20 @@ export function AgentPanel({
       <div className="relative px-5 py-3 border-b border-[#E5E7EB] flex items-center justify-between gap-2">
         <div className="min-w-0">
           <h2 className="text-sm font-semibold text-[#111827] leading-tight">
-            {t("Sculta AI 建模", "Sculta AI Modeling")}
+            {engine === "bob"
+              ? t("Bob AI 建模", "Bob AI Modeling")
+              : t("Sculta AI 建模", "Sculta AI Modeling")}
           </h2>
           <p className="text-[11.5px] text-[#6B7280] mt-0.5 truncate">
-            {t(
-              "已挂载 SKILL.md · 支持粘贴或上传参考图片",
-              "SKILL.md loaded · Paste or upload reference images",
-            )}
+            {engine === "bob"
+              ? t(
+                  "已挂载 Bob-Pipe 规范 · 独立运行（Sculta 已休眠）",
+                  "Bob-Pipe Skill loaded · Standalone (Sculta sleeping)",
+                )
+              : t(
+                  "已挂载 SKILL.md · 支持粘贴或上传参考图片",
+                  "SKILL.md loaded · Paste or upload reference images",
+                )}
           </p>
         </div>
 
@@ -1598,28 +1644,28 @@ export function AgentPanel({
                 }
               >
                 {msg.role === "user" ? (
-                  <div className="flex items-start justify-end gap-1.5 w-full">
-                    {onRecallMessage && (
-                      <button
-                        type="button"
-                        disabled={loading}
-                        onClick={() => onRecallMessage(msg.id)}
-                        className="mt-1 flex items-center justify-center w-6 h-6 rounded-md text-[#9CA3AF] hover:text-[#0F766E] hover:bg-[#F0FDFA] opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 transition-all shrink-0 disabled:opacity-30 disabled:cursor-not-allowed"
-                        title={t("撤回此条及后续回复，并回填到输入框", "Recall this message and edit")}
-                        aria-label={t("撤回消息", "Recall message")}
-                      >
-                        <QiArrowCornerUpLeft size={14} optical />
-                      </button>
-                    )}
-                    <div
-                      className={`flex flex-col items-end gap-2 max-w-[86%] rounded-xl transition-all duration-300 ${
-                        isHighlighted && !msg.text
-                          ? "p-1 ring-2 ring-[#0F766E]/45 bg-[#F0FDFA]/70"
-                          : ""
-                      }`}
-                    >
-                      {msg.images && msg.images.length > 0 && (
-                        <div className="flex flex-wrap justify-end gap-2">
+                  <div className="flex flex-col items-end gap-2 w-full">
+                    {msg.images && msg.images.length > 0 && (
+                      <div className="flex items-center justify-end gap-1.5 w-full">
+                        {!msg.text && onRecallMessage && (
+                          <button
+                            type="button"
+                            disabled={loading}
+                            onClick={() => onRecallMessage(msg.id)}
+                            className="flex items-center justify-center w-6 h-6 rounded-md text-[#9CA3AF] hover:text-[#0F766E] hover:bg-[#F0FDFA] opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 transition-all shrink-0 disabled:opacity-30 disabled:cursor-not-allowed"
+                            title={t("撤回此条及后续回复，并回填到输入框", "Recall this message and edit")}
+                            aria-label={t("撤回消息", "Recall message")}
+                          >
+                            <QiArrowCornerUpLeft size={14} optical />
+                          </button>
+                        )}
+                        <div
+                          className={`flex flex-wrap justify-end gap-2 max-w-[86%] rounded-xl transition-all duration-300 ${
+                            isHighlighted && !msg.text
+                              ? "p-1 ring-2 ring-[#0F766E]/45 bg-[#F0FDFA]/70"
+                              : ""
+                          }`}
+                        >
                           {msg.images.map((img) => (
                             <button
                               key={img.id}
@@ -1637,10 +1683,24 @@ export function AgentPanel({
                             </button>
                           ))}
                         </div>
-                      )}
-                      {msg.text && (
+                      </div>
+                    )}
+                    {msg.text && (
+                      <div className="flex items-center justify-end gap-1.5 w-full">
+                        {onRecallMessage && (
+                          <button
+                            type="button"
+                            disabled={loading}
+                            onClick={() => onRecallMessage(msg.id)}
+                            className="flex items-center justify-center w-6 h-6 rounded-md text-[#9CA3AF] hover:text-[#0F766E] hover:bg-[#F0FDFA] opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 transition-all shrink-0 disabled:opacity-30 disabled:cursor-not-allowed"
+                            title={t("撤回此条及后续回复，并回填到输入框", "Recall this message and edit")}
+                            aria-label={t("撤回消息", "Recall message")}
+                          >
+                            <QiArrowCornerUpLeft size={14} optical />
+                          </button>
+                        )}
                         <div
-                          className={`px-3.5 py-2.5 rounded-xl border text-[#111827] shadow-[0_1px_2px_rgba(15,23,42,0.03)] text-[13px] leading-relaxed whitespace-pre-wrap transition-all duration-300 ${
+                          className={`max-w-[86%] px-3.5 py-2.5 rounded-xl border text-[#111827] shadow-[0_1px_2px_rgba(15,23,42,0.03)] text-[13px] leading-relaxed whitespace-pre-wrap transition-all duration-300 ${
                             isHighlighted
                               ? "bg-[#F0FDFA] border-[#0F766E] ring-2 ring-[#0F766E]/30"
                               : "bg-white border-[#DCE0E6]"
@@ -1648,8 +1708,8 @@ export function AgentPanel({
                         >
                           {renderUserMessageText(msg.text, partNameSet)}
                         </div>
-                      )}
-                    </div>
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <div className="w-full">
@@ -1662,7 +1722,14 @@ export function AgentPanel({
                     >
                       <MarkdownMessage content={msg.text} isError={msg.error} />
                     </div>
-                    {msg.toolTrace && <ToolTraceList trace={msg.toolTrace} />}
+                    {msg.toolTrace && (
+                      <ToolTraceList
+                        trace={msg.toolTrace}
+                        harness={msg.harness}
+                        onRollbackCheckpoint={onRollbackCheckpoint}
+                        rollbackDisabled={loading}
+                      />
+                    )}
                     {(msg.model || typeof msg.elapsedMs === "number") && (
                       <p className="mt-1.5 text-[11px] text-[#9CA3AF] tabular-nums">
                         {msg.model && <span className="font-mono">{msg.model}</span>}
@@ -1681,19 +1748,28 @@ export function AgentPanel({
             );
           })}
 
-          {loading && (
-            <div className="py-2">
-              <div className="flex items-center gap-2 text-xs text-[#374151]">
-                <QiLoader size={14} optical className="animate-spin text-[#0F766E] shrink-0" />
-                <span className="leading-snug">
-                  {streamingStatus ||
-                    t(
-                      "正在调用 Gemini 与 Sculta 内核构建并校验几何体...",
-                      "Building and validating geometry with Gemini & Sculta...",
-                    )}
-                </span>
-              </div>
-              {liveToolTrace.length > 0 && (
+          {(loading || modelingProgress?.completed) && (
+            <div className="py-2 space-y-1.5">
+              {modelingProgress ? (
+                <ModelingProgressBar progress={modelingProgress} variant="panel" />
+              ) : (
+                <div className="flex items-center gap-2 text-xs text-[#374151]">
+                  <QiLoader size={14} optical className="animate-spin text-[#0F766E] shrink-0" />
+                  <span className="leading-snug">
+                    {streamingStatus ||
+                      (engine === "bob"
+                        ? t(
+                            "正在调用模型与 Bob 引擎构建场景...",
+                            "Building scene with model & Bob engine..."
+                          )
+                        : t(
+                            "正在调用模型与 Sculta 内核构建并校验几何体...",
+                            "Building and validating geometry with model & Sculta..."
+                          ))}
+                  </span>
+                </div>
+              )}
+              {loading && liveToolTrace.length > 0 && (
                 <ToolTraceList trace={liveToolTrace} defaultExpanded />
               )}
             </div>

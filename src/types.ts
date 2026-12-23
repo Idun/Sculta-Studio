@@ -103,6 +103,30 @@ export interface PresetSummary {
   unit: ScultaUnit;
 }
 
+export type SceneAnimationMode = "turntable" | "explode" | "assemble" | "float" | "custom";
+export type SceneAnimationEasing = "linear" | "easeInOut" | "easeOut" | "easeIn";
+
+export interface SceneAnimationKeyframe {
+  time: number;
+  part?: string;
+  position?: [number, number, number];
+  rotation?: [number, number, number];
+  scale?: number | [number, number, number];
+  easing?: SceneAnimationEasing;
+}
+
+export interface SceneAnimationSpec {
+  enabled: boolean;
+  title: string;
+  description?: string;
+  duration: number;
+  loop: boolean;
+  mode: SceneAnimationMode;
+  intensity?: number;
+  tracks?: SceneAnimationKeyframe[];
+  createdAt: number;
+}
+
 export interface StudioSnapshot {
   code: string;
   unit: string;
@@ -115,6 +139,7 @@ export interface StudioSnapshot {
   defaultModel?: string;
   scultaVersion?: string;
   presets?: PresetSummary[];
+  animation?: SceneAnimationSpec | null;
 }
 
 export interface ToolTraceEntry {
@@ -133,12 +158,27 @@ export interface ChatImage {
   previewUrl: string;
 }
 
+export interface AgentHarnessSummary {
+  runId: string;
+  turnsUsed: number;
+  maxTurns: number;
+  evalAttempts: number;
+  toolCalls: number;
+  autoRecovered: boolean;
+  checkpointId?: string;
+  sceneUpdated: boolean;
+  aborted: boolean;
+  activeSkills: string[];
+  elapsedMs: number;
+}
+
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant";
   text: string;
   images?: ChatImage[];
   toolTrace?: ToolTraceEntry[];
+  harness?: AgentHarnessSummary;
   model?: string;
   fallbackUsed?: boolean;
   elapsedMs?: number;
@@ -189,6 +229,127 @@ export interface SkillInfo {
 export type ActiveTab = "chat" | "code" | "inspect" | "skill";
 export type ViewportMode = "3d" | "png" | "svg";
 export type RenderView = "quad" | "iso" | "front" | "back" | "left" | "right" | "top";
+
+export type ModelingEngine = "sculta" | "bob";
+export type EngineRuntimeState = "active" | "sleeping";
+
+export type ModelingProgressStage =
+  | "connecting"
+  | "thinking"
+  | "inspecting"
+  | "evaluating"
+  | "exporting"
+  | "done";
+
+export interface ModelingProgressState {
+  engine: ModelingEngine;
+  stage: ModelingProgressStage;
+  text: string;
+  turn: number;
+  maxTurns: number;
+  percent: number;
+  startedAt: number;
+  completed?: boolean;
+  elapsedMs?: number;
+}
+
+export interface EnginesStatus {
+  activeEngine: ModelingEngine;
+  sculta: {
+    state: EngineRuntimeState;
+    version: string;
+    sessionCount: number;
+  };
+  bob: {
+    state: EngineRuntimeState;
+    version: string;
+    installed: boolean;
+    sessionCount: number;
+    activeProcesses: number;
+  };
+}
+
+export interface BobPartDiagnostics {
+  faces: number;
+  watertight: boolean;
+  volume: number;
+  bbox_min: [number, number, number];
+  bbox_max: [number, number, number];
+  components?: number;
+  genus?: number;
+  material?: string;
+  boundary_edges?: number;
+  non_manifold_edges?: number;
+  open_at?: [number, number, number];
+}
+
+export interface BobObservation {
+  ok: boolean;
+  elapsed_ms: number;
+  parts: Record<string, BobPartDiagnostics>;
+  lights?: unknown[];
+  warnings: string[];
+  log: string[];
+  written?: string[];
+  render?: string;
+  error?: string;
+}
+
+export interface BobPresetSummary {
+  id: string;
+  name: string;
+  nameEn: string;
+  summary: string;
+  summaryEn: string;
+  file: string;
+}
+
+export interface BobSnapshot {
+  code: string;
+  revision: number;
+  observation: BobObservation;
+  glbAvailable: boolean;
+  renderAvailable: boolean;
+  renderRevision: number;
+  renderQuality: "preview" | "high" | null;
+  assets: string[];
+  bobVersion: string;
+  presets: BobPresetSummary[];
+  sleeping: boolean;
+}
+
+export interface BobSkillInfo {
+  name: string;
+  version: string;
+  installed: boolean;
+  skillLoaded?: boolean;
+  skillPath: string;
+  scenesPath: string;
+  specPath?: string;
+  specSource?: "binary" | "bundled" | "none";
+  content: string;
+  scenesContent: string;
+  spec: string;
+  presets: BobPresetSummary[];
+}
+
+export interface BobUpdateCheckResult {
+  installed: boolean;
+  currentVersion: string;
+  latestVersion: string | null;
+  updateAvailable: boolean;
+  releaseUrl?: string;
+  publishedAt?: string;
+  error?: string;
+}
+
+export interface BobUpdateResult {
+  updated: boolean;
+  previousVersion: string;
+  currentVersion: string;
+  latestVersion: string;
+  message: string;
+}
 
 export interface ModelQuotaInfo {
   model: string;

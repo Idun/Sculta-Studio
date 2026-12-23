@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { TransformControls } from "three/examples/jsm/controls/TransformControls.js";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+import { invertAffineTransform, isPureAffineTransform } from "../lib/transformSync";
 import {
   QiHexagonCube,
   QiGrid,
@@ -10,6 +11,9 @@ import {
   QiRotateCcw,
   QiRotateCw,
   QiExpand,
+  QiExpandDiagonal,
+  QiCollapseDiagonal,
+  QiColorSwatch,
   QiCircleWarning,
   QiLoader,
   QiAlignBottomSimple,
@@ -30,15 +34,35 @@ import {
   QiScale,
   QiArrowCornerUpLeft,
   QiArrowCornerUpRight,
+  QiMotion,
 } from "qingicon-react";
 import { buildExportUrl } from "../lib/api";
 import { isEnglishLocale, useI18n } from "../lib/i18n";
+import {
+  AnimationPreviewBar,
+  type AnimationSourceId,
+  type EmbeddedAnimationClip,
+} from "./AnimationPreviewBar";
 import {
   GIZMO_VIEW_DIRECTIONS,
   OrientationGizmo,
   type GizmoViewId,
 } from "./OrientationGizmo";
-import type { RenderView, ScultaInvariants, ViewportMode } from "../types";
+import { ModelingProgressBar } from "./ModelingProgressBar";
+import {
+  MaterialPresetPanel,
+  type MaterialPresetDef,
+  type PartMaterialOverride,
+} from "./MaterialPresetPanel";
+import type {
+  ModelingProgressState,
+  RenderView,
+  SceneAnimationEasing,
+  SceneAnimationKeyframe,
+  SceneAnimationSpec,
+  ScultaInvariants,
+  ViewportMode,
+} from "../types";
 
 export interface PartTransformPayload {
   move?: [number, number, number];
@@ -47,6 +71,11 @@ export interface PartTransformPayload {
   pivotCenter?: [number, number, number];
   alignZ0?: boolean;
   centerXY?: boolean;
+}
+
+export interface ViewportActions {
+  applyLocalTransform: (partNames: string[], transform: PartTransformPayload) => boolean;
+  skipGlbReloadForRevision: (revision: number) => void;
 }
 
 type GizmoTransformMode = "translate" | "rotate" | "scale";
@@ -71,6 +100,7 @@ interface Viewport3DProps {
   onTransformPart?: (name: string, transform: PartTransformPayload) => void;
   onTransformParts?: (names: string[], transform: PartTransformPayload) => Promise<boolean>;
   onPreviewTransformCode?: (names: string[] | null, transform: PartTransformPayload | null) => void;
+  actionsRef?: MutableRefObject<ViewportActions | null>;
   viewportNotice?: string | null;
   onUndoLastAction?: () => void;
   canUndoAction?: boolean;
@@ -79,7 +109,18 @@ interface Viewport3DProps {
   onDismissNotice?: () => void;
   isStreaming?: boolean;
   streamingStageText?: string | null;
+  modelingProgress?: ModelingProgressState | null;
   streamingNewParts?: string[];
+  animation?: SceneAnimationSpec | null;
+  glbUrlOverride?: string;
+  pngUrlOverride?: string;
+  svgUrlOverride?: string;
+  engineLabel?: string;
+  raytraceToggle?: {
+    active: boolean;
+    available: boolean;
+    onSelect: () => void;
+  };
 }
 
 const VIEW_LABELS: Array<{ id: RenderView; label: string; labelEn: string }> = [
@@ -150,6 +191,8 @@ interface MeshMaterialEntry {
   partName: string | null;
   origMats: THREE.Material[];
   cadMats: THREE.Material[];
+  customMats?: THREE.Material[];
+  customKey?: string;
   isArray: boolean;
   hasDefaultMat: boolean;
 }
@@ -185,6 +228,7 @@ export function Viewport3D({
   onTransformPart,
   onTransformParts,
   onPreviewTransformCode,
+  actionsRef,
   viewportNotice = null,
   onUndoLastAction,
   canUndoAction = false,
@@ -193,14 +237,24 @@ export function Viewport3D({
   onDismissNotice,
   isStreaming = false,
   streamingStageText = null,
+  modelingProgress = null,
   streamingNewParts = [],
+  animation = null,
+  glbUrlOverride,
+  pngUrlOverride,
+  svgUrlOverride,
+  engineLabel = "Sculta",
+  raytraceToggle,
 }: Viewport3DProps) {
   const { isEn, t } = useI18n();
   const isEnRef = useRef(isEn);
   isEnRef.current = isEn;
   const containerRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
-  const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
+  const perspCameraRef = useRef<THREE.PerspectiveCamera | null>(null);
+  const orthoCameraRef = useRef<THREE.OrthographicCamera | null>(null);
+  const cameraRef = useRef<THREE.PerspectiveCamera | THREE.OrthographicCamera | null>(null);
+  const projectionModeRef = useRef<"perspective" | "orthographic">("perspective");
   const controlsRef = useRef<OrbitControls | null>(null);
   const transformControlsRef = useRef<TransformControls | null>(null);
   const transformPivotRef = useRef<THREE.Object3D | null>(null);
@@ -235,6 +289,8 @@ export function Viewport3D({
   const alignPopoverRef = useRef<HTMLDivElement | null>(null);
   const stepPopoverRef = useRef<HTMLDivElement | null>(null);
   const partsPopoverRef = useRef<HTMLDivElement | null>(null);
+  const materialPopoverRef = useRef<HTMLDivElement | null>(null);
+  const materialDockBtnRef = useRef<HTMLButtonElement | null>(null);
   const transformPopoverRef = useRef<HTMLDivElement | null>(null);
   const isStreamingRef = useRef(isStreaming);
   const streamingNewPartsRef = useRef<string[]>(streamingNewParts);
@@ -245,12 +301,28 @@ export function Viewport3D({
   const isDraggingGizmoRef = useRef(false);
   const dragJustEndedRef = useRef(false);
   const transformModeRef = useRef<GizmoTransformMode | null>(null);
+  const skipGlbReloadRevisionsRef = useRef<Set<number>>(new Set());
+  const prevGlbSourceKeyRef = useRef<"sculta" | "bob" | null>(null);
+  const previewThrottleTimerRef = useRef<number | null>(null);
+  const pendingPreviewArgsRef = useRef<{
+    names: string[] | null;
+    payload: PartTransformPayload | null;
+  } | null>(null);
 
   const [wireframe, setWireframe] = useState(false);
   const [showEdges, setShowEdges] = useState(true);
   const [partColorMode, setPartColorMode] = useState(false);
   const [showGrid, setShowGrid] = useState(true);
   const [showAxes, setShowAxes] = useState(false);
+  const [projectionMode, setProjectionMode] = useState<"perspective" | "orthographic">("perspective");
+  const [animOpen, setAnimOpen] = useState(false);
+  const [animSource, setAnimSource] = useState<AnimationSourceId>("spec");
+  const [animPlaying, setAnimPlaying] = useState(false);
+  const [animProgress, setAnimProgress] = useState(0);
+  const [animSpeed, setAnimSpeed] = useState(1);
+  const [animLoop, setAnimLoop] = useState(true);
+  const [animIntensity, setAnimIntensity] = useState(1);
+  const [animClips, setAnimClips] = useState<EmbeddedAnimationClip[]>([]);
   const [alignBottom, setAlignBottom] = useState(true);
   const [centerOrigin, setCenterOrigin] = useState(true);
   const [snapToGrid, setSnapToGrid] = useState(false);
@@ -259,6 +331,11 @@ export function Viewport3D({
   const [alignOpen, setAlignOpen] = useState(false);
   const [stepOpen, setStepOpen] = useState(false);
   const [partsOpen, setPartsOpen] = useState(false);
+  const [materialOpen, setMaterialOpen] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [partMaterialOverrides, setPartMaterialOverrides] = useState<
+    Record<string, PartMaterialOverride>
+  >({});
   const [transformOpen, setTransformOpen] = useState(false);
   const [transformMode, setTransformMode] = useState<GizmoTransformMode | null>(null);
   const [dragHudText, setDragHudText] = useState<string | null>(null);
@@ -300,6 +377,698 @@ export function Viewport3D({
   transformModeRef.current = transformMode;
   isStreamingRef.current = isStreaming;
   streamingNewPartsRef.current = streamingNewParts;
+
+  // Animation preview refs (kept outside React render cycle for smooth 60fps)
+  const animMixerRef = useRef<THREE.AnimationMixer | null>(null);
+  const animActionRef = useRef<THREE.AnimationAction | null>(null);
+  const animClipsRef = useRef<THREE.AnimationClip[]>([]);
+  const animSpecRef = useRef<SceneAnimationSpec | null>(null);
+  const lastSeenAnimCreatedAtRef = useRef<number | null>(null);
+  const animSnapshotRef = useRef<{
+    root: THREE.Object3D;
+    origRootPos: THREE.Vector3;
+    origRootQuat: THREE.Quaternion;
+    origRootScale: THREE.Vector3;
+    origRootWorldMat: THREE.Matrix4;
+    rootParentWorldInv: THREE.Matrix4;
+    visualScale: number;
+    assemblyCenter: THREE.Vector3;
+    assemblyRadius: number;
+    partCount: number;
+    parts: Array<{
+      mesh: THREE.Mesh;
+      partName: string;
+      origLocalPos: THREE.Vector3;
+      origLocalQuat: THREE.Quaternion;
+      origLocalScale: THREE.Vector3;
+      origWorldMat: THREE.Matrix4;
+      parentWorldInv: THREE.Matrix4;
+      partWorldCenter: THREE.Vector3;
+      localUnitDisp: THREE.Vector3;
+      partIndex: number;
+      partCount: number;
+    }>;
+  } | null>(null);
+  const animTurntableOffsetRef = useRef<THREE.Vector3 | null>(null);
+  const animTurntableTargetRef = useRef<THREE.Vector3 | null>(null);
+  const animStateRef = useRef<{
+    open: boolean;
+    playing: boolean;
+    source: AnimationSourceId;
+    progress: number;
+    speed: number;
+    loop: boolean;
+    intensity: number;
+    duration: number;
+    pingPongDir: 1 | -1;
+    lastFrameMs: number;
+    lastUiSyncMs: number;
+    viewportMode: ViewportMode;
+  }>({
+    open: false,
+    playing: false,
+    source: "spec",
+    progress: 0,
+    speed: 1,
+    loop: true,
+    intensity: 1,
+    duration: 4,
+    pingPongDir: 1,
+    lastFrameMs: 0,
+    lastUiSyncMs: 0,
+    viewportMode: mode,
+  });
+
+  const hasSpecAnimation = Boolean(animation && animation.enabled);
+  const hasEmbeddedAnimation = animClips.length > 0;
+  const hasAnimation = hasSpecAnimation || hasEmbeddedAnimation;
+
+  const getEffectiveSource = (
+    preferred: AnimationSourceId,
+    specVal: SceneAnimationSpec | null,
+    clipsCount: number
+  ): AnimationSourceId => {
+    if (preferred === "spec" && specVal?.enabled) return "spec";
+    if (preferred.startsWith("clip:")) {
+      const idx = Number(preferred.slice(5));
+      if (Number.isFinite(idx) && idx >= 0 && idx < clipsCount) return preferred;
+    }
+    if (specVal?.enabled) return "spec";
+    if (clipsCount > 0) return "clip:0";
+    return "spec";
+  };
+
+  const effectiveAnimSource = getEffectiveSource(animSource, animation, animClips.length);
+
+  const getAnimationDuration = (sourceId: AnimationSourceId): number => {
+    if (sourceId.startsWith("clip:")) {
+      const idx = Number(sourceId.slice(5));
+      const clip = animClipsRef.current[idx];
+      if (clip && clip.duration > 0.01) return clip.duration;
+      return 4;
+    }
+    const specVal = animSpecRef.current;
+    if (specVal?.enabled && Number.isFinite(specVal.duration) && specVal.duration > 0.05) {
+      return specVal.duration;
+    }
+    return 4;
+  };
+
+  const animDuration = useMemo(() => {
+    if (effectiveAnimSource.startsWith("clip:")) {
+      const idx = Number(effectiveAnimSource.slice(5));
+      const clip = animClips.find((c) => c.index === idx);
+      if (clip && clip.duration > 0.01) return clip.duration;
+      return 4;
+    }
+    if (animation?.enabled && Number.isFinite(animation.duration) && animation.duration > 0.05) {
+      return animation.duration;
+    }
+    return 4;
+  }, [effectiveAnimSource, animClips, animation]);
+
+  animSpecRef.current = animation?.enabled ? animation : null;
+  animStateRef.current.open = animOpen && hasAnimation;
+  animStateRef.current.playing = animPlaying && hasAnimation;
+  animStateRef.current.source = effectiveAnimSource;
+  animStateRef.current.speed = animSpeed;
+  animStateRef.current.loop = animLoop;
+  animStateRef.current.intensity = animIntensity;
+  animStateRef.current.duration = animDuration;
+  animStateRef.current.viewportMode = mode;
+
+  const restoreAnimationTransforms = () => {
+    const snap = animSnapshotRef.current;
+    if (snap) {
+      snap.root.position.copy(snap.origRootPos);
+      snap.root.quaternion.copy(snap.origRootQuat);
+      snap.root.scale.copy(snap.origRootScale);
+      for (const item of snap.parts) {
+        item.mesh.position.copy(item.origLocalPos);
+        item.mesh.quaternion.copy(item.origLocalQuat);
+        item.mesh.scale.copy(item.origLocalScale);
+      }
+      snap.root.updateMatrixWorld(true);
+    }
+    if (animActionRef.current) {
+      animActionRef.current.stop();
+      animActionRef.current = null;
+    }
+    if (animMixerRef.current) {
+      animMixerRef.current.stopAllAction();
+      animMixerRef.current.update(0);
+    }
+  };
+
+  const captureAnimationSnapshot = () => {
+    const group = modelGroupRef.current;
+    const root = metricsRef.current?.root;
+    if (!group || !root) {
+      animSnapshotRef.current = null;
+      return;
+    }
+    root.updateMatrixWorld(true);
+
+    const meshesByPart = new Map<string, THREE.Mesh[]>();
+    const assemblyBox = new THREE.Box3();
+    let hasMesh = false;
+
+    root.traverse((obj) => {
+      if (obj instanceof THREE.Mesh && !obj.userData.isSelectionOutline) {
+        const key =
+          typeof obj.userData.scultaPartName === "string" && obj.userData.scultaPartName
+            ? obj.userData.scultaPartName
+            : obj.uuid;
+        const list = meshesByPart.get(key) || [];
+        list.push(obj);
+        meshesByPart.set(key, list);
+        assemblyBox.expandByObject(obj);
+        hasMesh = true;
+      }
+    });
+
+    if (!hasMesh || assemblyBox.isEmpty()) {
+      animSnapshotRef.current = null;
+      return;
+    }
+
+    const assemblyCenter = assemblyBox.getCenter(new THREE.Vector3());
+    const sphere = new THREE.Sphere();
+    assemblyBox.getBoundingSphere(sphere);
+    const assemblyRadius = Math.max(sphere.radius, 0.25);
+
+    const partEntries = Array.from(meshesByPart.entries());
+    const partCount = partEntries.length;
+    const tmpA = new THREE.Vector3();
+    const tmpB = new THREE.Vector3();
+    const partsSnap: NonNullable<typeof animSnapshotRef.current>["parts"] = [];
+
+    partEntries.forEach(([partName, meshes], partIndex) => {
+      const pBox = new THREE.Box3();
+      for (const m of meshes) {
+        pBox.expandByObject(m);
+      }
+      const partWorldCenter = pBox.getCenter(new THREE.Vector3());
+      const worldDir = partWorldCenter.clone().sub(assemblyCenter);
+      if (worldDir.length() < assemblyRadius * 0.03) {
+        if (partCount === 1) {
+          worldDir.set(0, 1, 0);
+        } else {
+          const angle = (partIndex / partCount) * Math.PI * 2;
+          const elev = ((partIndex % 3) - 1) * 0.45;
+          worldDir.set(Math.cos(angle), elev + 0.35, Math.sin(angle));
+        }
+      }
+      worldDir.normalize();
+
+      for (const mesh of meshes) {
+        const parent = mesh.parent || root;
+        parent.updateMatrixWorld(true);
+        mesh.updateMatrixWorld(true);
+        tmpA.copy(assemblyCenter);
+        tmpB.copy(assemblyCenter).add(worldDir);
+        const localOrigin = parent.worldToLocal(tmpA);
+        const localTip = parent.worldToLocal(tmpB);
+        const localUnitDisp = localTip.sub(localOrigin);
+
+        partsSnap.push({
+          mesh,
+          partName,
+          origLocalPos: mesh.position.clone(),
+          origLocalQuat: mesh.quaternion.clone(),
+          origLocalScale: mesh.scale.clone(),
+          origWorldMat: mesh.matrixWorld.clone(),
+          parentWorldInv: parent.matrixWorld.clone().invert(),
+          partWorldCenter: partWorldCenter.clone(),
+          localUnitDisp,
+          partIndex,
+          partCount,
+        });
+      }
+    });
+
+    const rootParent = root.parent || group;
+    rootParent.updateMatrixWorld(true);
+
+    animSnapshotRef.current = {
+      root,
+      origRootPos: root.position.clone(),
+      origRootQuat: root.quaternion.clone(),
+      origRootScale: root.scale.clone(),
+      origRootWorldMat: root.matrixWorld.clone(),
+      rootParentWorldInv: rootParent.matrixWorld.clone().invert(),
+      visualScale: metricsRef.current?.visualScale ?? 1,
+      assemblyCenter,
+      assemblyRadius,
+      partCount,
+      parts: partsSnap,
+    };
+  };
+
+  const applyAnimationFrame = (
+    sourceId: AnimationSourceId,
+    progressVal: number,
+    intensityVal: number
+  ) => {
+    const p = THREE.MathUtils.clamp(progressVal, 0, 1);
+
+    if (sourceId.startsWith("clip:")) {
+      const mixer = animMixerRef.current;
+      const idx = Number(sourceId.slice(5));
+      const clip = animClipsRef.current[idx];
+      if (!mixer || !clip) return;
+      let action = animActionRef.current;
+      if (!action || action.getClip() !== clip) {
+        mixer.stopAllAction();
+        action = mixer.clipAction(clip);
+        action.setLoop(THREE.LoopRepeat, Infinity);
+        action.clampWhenFinished = true;
+        action.play();
+        animActionRef.current = action;
+      }
+      action.paused = true;
+      action.time = Math.min(Math.max(p * clip.duration, 0), clip.duration);
+      mixer.update(0);
+      return;
+    }
+
+    const spec = animSpecRef.current;
+    if (!spec || !spec.enabled) return;
+
+    const targetMode = spec.mode;
+
+    if (targetMode === "turntable") {
+      const activeCam = cameraRef.current;
+      const controls = controlsRef.current;
+      if (!activeCam || !controls) return;
+      if (!animTurntableOffsetRef.current || !animTurntableTargetRef.current) {
+        animTurntableTargetRef.current = controls.target.clone();
+        animTurntableOffsetRef.current = activeCam.position
+          .clone()
+          .sub(controls.target);
+      }
+      const angle = p * Math.PI * 2;
+      const rotated = animTurntableOffsetRef.current
+        .clone()
+        .applyAxisAngle(new THREE.Vector3(0, 1, 0), angle);
+      controls.target.copy(animTurntableTargetRef.current);
+      activeCam.position.copy(animTurntableTargetRef.current).add(rotated);
+      activeCam.lookAt(animTurntableTargetRef.current);
+      return;
+    }
+
+    const snap = animSnapshotRef.current;
+    if (!snap) return;
+
+    if (targetMode === "explode") {
+      const eased =
+        p < 0.5 ? 4 * p * p * p : 1 - Math.pow(-2 * p + 2, 3) / 2;
+      const dist = eased * snap.assemblyRadius * 0.85 * intensityVal;
+      for (const item of snap.parts) {
+        item.mesh.position
+          .copy(item.origLocalPos)
+          .addScaledVector(item.localUnitDisp, dist);
+        item.mesh.quaternion.copy(item.origLocalQuat);
+        item.mesh.scale.copy(item.origLocalScale);
+      }
+      snap.root.updateMatrixWorld(true);
+      return;
+    }
+
+    if (targetMode === "assemble") {
+      const total = Math.max(snap.partCount, 1);
+      const windowSize = total === 1 ? 1 : Math.max(0.32, 1.4 / total);
+      const maxStart = Math.max(0, 1 - windowSize);
+      const maxDist = snap.assemblyRadius * 0.95 * intensityVal;
+
+      for (const item of snap.parts) {
+        const start =
+          total === 1 ? 0 : (item.partIndex / Math.max(total - 1, 1)) * maxStart;
+        const localT = THREE.MathUtils.clamp((p - start) / windowSize, 0, 1);
+        const eased = 1 - Math.pow(1 - localT, 3);
+        const dist = (1 - eased) * maxDist;
+        item.mesh.position
+          .copy(item.origLocalPos)
+          .addScaledVector(item.localUnitDisp, dist);
+        item.mesh.quaternion.copy(item.origLocalQuat);
+        const scaleFactor = 0.72 + 0.28 * eased;
+        item.mesh.scale.copy(item.origLocalScale).multiplyScalar(scaleFactor);
+      }
+      snap.root.updateMatrixWorld(true);
+      return;
+    }
+
+    if (targetMode === "float") {
+      const yaw = Math.sin(p * Math.PI * 2) * 0.28;
+      const bob = Math.sin(p * Math.PI * 4) * snap.assemblyRadius * 0.08;
+      const qYaw = new THREE.Quaternion().setFromAxisAngle(
+        new THREE.Vector3(0, 1, 0),
+        yaw
+      );
+      const offsetFromRoot = snap.assemblyCenter
+        .clone()
+        .sub(snap.origRootPos)
+        .applyQuaternion(qYaw);
+      snap.root.quaternion.copy(snap.origRootQuat).premultiply(qYaw);
+      snap.root.position.copy(snap.assemblyCenter).sub(offsetFromRoot);
+      snap.root.position.y += bob;
+      snap.root.updateMatrixWorld(true);
+      return;
+    }
+
+    if (targetMode === "custom" && spec.tracks && spec.tracks.length > 0) {
+      const curTime = p * Math.max(spec.duration, 0.01);
+
+      const easeFn = (u: number, easing?: SceneAnimationEasing): number => {
+        const t = THREE.MathUtils.clamp(u, 0, 1);
+        if (easing === "linear") return t;
+        if (easing === "easeIn") return t * t * t;
+        if (easing === "easeOut") return 1 - Math.pow(1 - t, 3);
+        // default easeInOut
+        return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+      };
+
+      const sampleVec3 = (
+        kfs: Array<{ time: number; value: [number, number, number]; easing?: SceneAnimationEasing }>,
+        fallback: [number, number, number]
+      ): [number, number, number] => {
+        if (kfs.length === 0) return fallback;
+        if (curTime <= kfs[0].time) return kfs[0].value;
+        const last = kfs[kfs.length - 1];
+        if (curTime >= last.time) return last.value;
+        for (let i = 0; i < kfs.length - 1; i += 1) {
+          const a = kfs[i];
+          const b = kfs[i + 1];
+          if (curTime >= a.time && curTime <= b.time) {
+            const span = Math.max(b.time - a.time, 1e-6);
+            const e = easeFn((curTime - a.time) / span, b.easing);
+            return [
+              a.value[0] + (b.value[0] - a.value[0]) * e,
+              a.value[1] + (b.value[1] - a.value[1]) * e,
+              a.value[2] + (b.value[2] - a.value[2]) * e,
+            ];
+          }
+        }
+        return last.value;
+      };
+
+      const grouped = new Map<string, SceneAnimationKeyframe[]>();
+      for (const kf of spec.tracks) {
+        const key = kf.part && kf.part.trim() ? kf.part.trim() : "__all__";
+        const list = grouped.get(key) || [];
+        list.push(kf);
+        grouped.set(key, list);
+      }
+
+      const axisX = new THREE.Vector3(1, 0, 0);
+      const axisY = new THREE.Vector3(0, 0, -1); // Sculta Y -> Three -Z
+      const axisZ = new THREE.Vector3(0, 1, 0); // Sculta Z -> Three +Y
+      const qX = new THREE.Quaternion();
+      const qY = new THREE.Quaternion();
+      const qZ = new THREE.Quaternion();
+      const qDelta = new THREE.Quaternion();
+      const matToOrigin = new THREE.Matrix4();
+      const matRotScale = new THREE.Matrix4();
+      const matFromOrigin = new THREE.Matrix4();
+      const matDelta = new THREE.Matrix4();
+      const matWorld = new THREE.Matrix4();
+      const matLocal = new THREE.Matrix4();
+      const scaleVec = new THREE.Vector3();
+      const dispVec = new THREE.Vector3();
+
+      const buildPivotDelta = (
+        pivot: THREE.Vector3,
+        posSculta: [number, number, number],
+        rotScultaDeg: [number, number, number],
+        scaleTuple: [number, number, number]
+      ) => {
+        const vs = snap.visualScale;
+        dispVec.set(posSculta[0] * vs, posSculta[2] * vs, -posSculta[1] * vs);
+        qX.setFromAxisAngle(axisX, THREE.MathUtils.degToRad(rotScultaDeg[0]));
+        qY.setFromAxisAngle(axisY, THREE.MathUtils.degToRad(rotScultaDeg[1]));
+        qZ.setFromAxisAngle(axisZ, THREE.MathUtils.degToRad(rotScultaDeg[2]));
+        qDelta.copy(qZ).multiply(qY).multiply(qX);
+        scaleVec.set(scaleTuple[0], scaleTuple[1], scaleTuple[2]);
+
+        matToOrigin.makeTranslation(-pivot.x, -pivot.y, -pivot.z);
+        matRotScale.compose(new THREE.Vector3(0, 0, 0), qDelta, scaleVec);
+        matFromOrigin.makeTranslation(
+          pivot.x + dispVec.x,
+          pivot.y + dispVec.y,
+          pivot.z + dispVec.z
+        );
+        matDelta.copy(matFromOrigin).multiply(matRotScale).multiply(matToOrigin);
+      };
+
+      const sampleTrackTransform = (kfs: SceneAnimationKeyframe[]) => {
+        const sorted = [...kfs].sort((a, b) => a.time - b.time);
+        const posKfs: Array<{ time: number; value: [number, number, number]; easing?: SceneAnimationEasing }> = [];
+        const rotKfs: Array<{ time: number; value: [number, number, number]; easing?: SceneAnimationEasing }> = [];
+        const sclKfs: Array<{ time: number; value: [number, number, number]; easing?: SceneAnimationEasing }> = [];
+        for (const kf of sorted) {
+          if (kf.position) posKfs.push({ time: kf.time, value: kf.position, easing: kf.easing });
+          if (kf.rotation) rotKfs.push({ time: kf.time, value: kf.rotation, easing: kf.easing });
+          if (kf.scale !== undefined) {
+            const s: [number, number, number] = Array.isArray(kf.scale)
+              ? kf.scale
+              : [kf.scale, kf.scale, kf.scale];
+            sclKfs.push({ time: kf.time, value: s, easing: kf.easing });
+          }
+        }
+        return {
+          pos: sampleVec3(posKfs, [0, 0, 0]),
+          rot: sampleVec3(rotKfs, [0, 0, 0]),
+          scl: sampleVec3(sclKfs, [1, 1, 1]),
+        };
+      };
+
+      // Reset to rest before applying this frame's tracks
+      snap.root.position.copy(snap.origRootPos);
+      snap.root.quaternion.copy(snap.origRootQuat);
+      snap.root.scale.copy(snap.origRootScale);
+      for (const item of snap.parts) {
+        item.mesh.position.copy(item.origLocalPos);
+        item.mesh.quaternion.copy(item.origLocalQuat);
+        item.mesh.scale.copy(item.origLocalScale);
+      }
+
+      const allKfs = grouped.get("__all__");
+      if (allKfs) {
+        const { pos, rot, scl } = sampleTrackTransform(allKfs);
+        buildPivotDelta(snap.assemblyCenter, pos, rot, scl);
+        matWorld.copy(matDelta).multiply(snap.origRootWorldMat);
+        matLocal.copy(snap.rootParentWorldInv).multiply(matWorld);
+        matLocal.decompose(snap.root.position, snap.root.quaternion, snap.root.scale);
+      }
+
+      for (const item of snap.parts) {
+        const partKfs = grouped.get(item.partName);
+        if (!partKfs) continue;
+        const { pos, rot, scl } = sampleTrackTransform(partKfs);
+        buildPivotDelta(item.partWorldCenter, pos, rot, scl);
+        matWorld.copy(matDelta).multiply(item.origWorldMat);
+        matLocal.copy(item.parentWorldInv).multiply(matWorld);
+        matLocal.decompose(item.mesh.position, item.mesh.quaternion, item.mesh.scale);
+      }
+      snap.root.updateMatrixWorld(true);
+    }
+  };
+
+  const captureTurntableBase = () => {
+    const activeCam = cameraRef.current;
+    const controls = controlsRef.current;
+    if (!activeCam || !controls) return;
+    animTurntableTargetRef.current = controls.target.clone();
+    animTurntableOffsetRef.current = activeCam.position
+      .clone()
+      .sub(controls.target);
+  };
+
+  const handleOpenAnimation = () => {
+    if (!hasAnimation) return;
+    if (animOpen) {
+      handleCloseAnimation();
+      return;
+    }
+    setAlignOpen(false);
+    setStepOpen(false);
+    setPartsOpen(false);
+    setMaterialOpen(false);
+    setTransformOpen(false);
+    setTransformMode(null);
+    if (cameraAnimCancelRef.current) {
+      cameraAnimCancelRef.current();
+      cameraAnimCancelRef.current = null;
+    }
+    captureAnimationSnapshot();
+    const src = getEffectiveSource(animSource, animation, animClips.length);
+    setAnimSource(src);
+    const shouldLoop =
+      src === "spec" && animation ? animation.loop : true;
+    setAnimLoop(shouldLoop);
+    animStateRef.current.loop = shouldLoop;
+    animStateRef.current.source = src;
+    animStateRef.current.duration = getAnimationDuration(src);
+    if (src === "spec" && animation?.intensity !== undefined) {
+      setAnimIntensity(animation.intensity);
+      animStateRef.current.intensity = animation.intensity;
+    }
+    if (src === "spec" && animation?.mode === "turntable") {
+      captureTurntableBase();
+    }
+    animStateRef.current.progress = 0;
+    animStateRef.current.pingPongDir = 1;
+    animStateRef.current.lastFrameMs = performance.now();
+    animStateRef.current.lastUiSyncMs = performance.now();
+    setAnimProgress(0);
+    setAnimOpen(true);
+    setAnimPlaying(true);
+  };
+
+  const handleCloseAnimation = () => {
+    setAnimPlaying(false);
+    setAnimOpen(false);
+    animStateRef.current.progress = 0;
+    animStateRef.current.pingPongDir = 1;
+    animTurntableOffsetRef.current = null;
+    animTurntableTargetRef.current = null;
+    setAnimProgress(0);
+    restoreAnimationTransforms();
+  };
+
+  const handleAnimSourceChange = (nextSource: AnimationSourceId) => {
+    restoreAnimationTransforms();
+    setAnimSource(nextSource);
+    animStateRef.current.source = nextSource;
+    animStateRef.current.progress = 0;
+    animStateRef.current.pingPongDir = 1;
+    animStateRef.current.duration = getAnimationDuration(nextSource);
+    animStateRef.current.lastFrameMs = performance.now();
+    setAnimProgress(0);
+    if (nextSource === "spec" && animation?.mode === "turntable") {
+      captureTurntableBase();
+    } else {
+      animTurntableOffsetRef.current = null;
+      animTurntableTargetRef.current = null;
+    }
+    applyAnimationFrame(nextSource, 0, animIntensity);
+  };
+
+  const handleAnimTogglePlay = () => {
+    if (!hasAnimation) return;
+    setAnimPlaying((prev) => {
+      const next = !prev;
+      if (next) {
+        if (animStateRef.current.progress >= 0.999 && animStateRef.current.pingPongDir === 1) {
+          animStateRef.current.progress = 0;
+          setAnimProgress(0);
+        }
+        if (
+          effectiveAnimSource === "spec" &&
+          animation?.mode === "turntable" &&
+          !animTurntableOffsetRef.current
+        ) {
+          captureTurntableBase();
+        }
+        animStateRef.current.lastFrameMs = performance.now();
+        animStateRef.current.lastUiSyncMs = performance.now();
+      }
+      return next;
+    });
+  };
+
+  const handleAnimReset = () => {
+    animStateRef.current.progress = 0;
+    animStateRef.current.pingPongDir = 1;
+    animStateRef.current.lastFrameMs = performance.now();
+    setAnimProgress(0);
+    if (effectiveAnimSource === "spec" && animation?.mode === "turntable") {
+      applyAnimationFrame(effectiveAnimSource, 0, animIntensity);
+    } else {
+      restoreAnimationTransforms();
+      applyAnimationFrame(effectiveAnimSource, 0, animIntensity);
+    }
+  };
+
+  const handleAnimSeek = (nextProgress: number) => {
+    if (!hasAnimation) return;
+    const clamped = THREE.MathUtils.clamp(nextProgress, 0, 1);
+    animStateRef.current.progress = clamped;
+    animStateRef.current.lastFrameMs = performance.now();
+    setAnimProgress(clamped);
+    applyAnimationFrame(effectiveAnimSource, clamped, animIntensity);
+  };
+
+  const handleAnimIntensityChange = (nextVal: number) => {
+    setAnimIntensity(nextVal);
+    animStateRef.current.intensity = nextVal;
+    if (
+      animOpen &&
+      effectiveAnimSource === "spec" &&
+      (animation?.mode === "explode" || animation?.mode === "assemble")
+    ) {
+      applyAnimationFrame(effectiveAnimSource, animStateRef.current.progress, nextVal);
+    }
+  };
+
+  // Strictly close & reset when model has no animation, and auto-open timeline when AI attaches a new animation
+  useEffect(() => {
+    if (!hasAnimation) {
+      if (animOpen || animPlaying) {
+        setAnimPlaying(false);
+        setAnimOpen(false);
+        animStateRef.current.progress = 0;
+        animStateRef.current.pingPongDir = 1;
+        animTurntableOffsetRef.current = null;
+        animTurntableTargetRef.current = null;
+        setAnimProgress(0);
+        restoreAnimationTransforms();
+      }
+      if (!animation) {
+        lastSeenAnimCreatedAtRef.current = null;
+      }
+      return;
+    }
+
+    if (
+      animation?.enabled &&
+      animation.createdAt !== lastSeenAnimCreatedAtRef.current &&
+      glbAvailable
+    ) {
+      lastSeenAnimCreatedAtRef.current = animation.createdAt;
+      restoreAnimationTransforms();
+      captureAnimationSnapshot();
+      setAnimSource("spec");
+      setAnimLoop(animation.loop);
+      setAnimIntensity(animation.intensity ?? 1);
+      animStateRef.current.source = "spec";
+      animStateRef.current.loop = animation.loop;
+      animStateRef.current.intensity = animation.intensity ?? 1;
+      animStateRef.current.duration = Math.max(animation.duration || 4, 0.1);
+      animStateRef.current.progress = 0;
+      animStateRef.current.pingPongDir = 1;
+      animStateRef.current.lastFrameMs = performance.now();
+      animStateRef.current.lastUiSyncMs = performance.now();
+      if (animation.mode === "turntable") {
+        captureTurntableBase();
+      } else {
+        animTurntableOffsetRef.current = null;
+        animTurntableTargetRef.current = null;
+      }
+      setTransformMode(null);
+      setAnimProgress(0);
+      setAnimOpen(true);
+      setAnimPlaying(true);
+    }
+  }, [hasAnimation, animation, glbAvailable, modelLoadTick]);
+
+  // Pause playback automatically when leaving 3D mode
+  useEffect(() => {
+    if (mode !== "3d" && animPlaying) {
+      setAnimPlaying(false);
+    }
+  }, [mode, animPlaying]);
+
   const selectedList = useMemo(() => Array.from(multiSelectedParts), [multiSelectedParts]);
   const allSelectedHidden =
     selectedList.length > 0 && selectedList.every((n) => hiddenParts.has(n));
@@ -380,9 +1149,35 @@ export function Viewport3D({
     });
   }, [parts]);
 
+  // Reset per-engine material overrides when switching between Sculta and Bob
+  useEffect(() => {
+    setPartMaterialOverrides({});
+    setMaterialOpen(false);
+  }, [engineLabel]);
+
+  // Trigger a clean layout/renderer resize whenever studio fullscreen toggles
+  useEffect(() => {
+    const raf = window.requestAnimationFrame(() => {
+      window.dispatchEvent(new Event("resize"));
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [isFullscreen]);
+
+  // Allow Escape to exit fullscreen even when viewing Quad PNG or Blueprint SVG
+  useEffect(() => {
+    if (!isFullscreen || mode === "3d") return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setIsFullscreen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isFullscreen, mode]);
+
   // Close popovers on outside click / Escape
   useEffect(() => {
-    if (!alignOpen && !stepOpen && !partsOpen && !transformOpen) return;
+    if (!alignOpen && !stepOpen && !partsOpen && !materialOpen && !transformOpen) return;
     const onDocClick = (e: MouseEvent) => {
       const target = e.target as Node;
       if (alignOpen && alignPopoverRef.current && !alignPopoverRef.current.contains(target)) {
@@ -394,6 +1189,14 @@ export function Viewport3D({
       if (partsOpen && partsPopoverRef.current && !partsPopoverRef.current.contains(target)) {
         setPartsOpen(false);
       }
+      if (
+        materialOpen &&
+        materialPopoverRef.current &&
+        !materialPopoverRef.current.contains(target) &&
+        !(materialDockBtnRef.current && materialDockBtnRef.current.contains(target))
+      ) {
+        setMaterialOpen(false);
+      }
       if (transformOpen && transformPopoverRef.current && !transformPopoverRef.current.contains(target)) {
         setTransformOpen(false);
       }
@@ -403,6 +1206,7 @@ export function Viewport3D({
         setAlignOpen(false);
         setStepOpen(false);
         setPartsOpen(false);
+        setMaterialOpen(false);
         setTransformOpen(false);
       }
     };
@@ -412,21 +1216,112 @@ export function Viewport3D({
       document.removeEventListener("mousedown", onDocClick);
       document.removeEventListener("keydown", onKeyDown);
     };
-  }, [alignOpen, stepOpen, partsOpen, transformOpen]);
+  }, [alignOpen, stepOpen, partsOpen, materialOpen, transformOpen]);
+
+  const getViewportAspect = () => {
+    const el = containerRef.current;
+    if (!el || el.clientWidth <= 0 || el.clientHeight <= 0) return 16 / 9;
+    return el.clientWidth / el.clientHeight;
+  };
+
+  const applyOrthoFrustum = (
+    ortho: THREE.OrthographicCamera,
+    halfHeight: number,
+    aspect: number,
+    distance: number
+  ) => {
+    const safeHalfH = Math.max(halfHeight, 0.05);
+    const safeAspect = Math.max(aspect, 0.1);
+    ortho.left = -safeHalfH * safeAspect;
+    ortho.right = safeHalfH * safeAspect;
+    ortho.top = safeHalfH;
+    ortho.bottom = -safeHalfH;
+    ortho.zoom = 1;
+    ortho.near = -Math.max(distance * 20, 200);
+    ortho.far = Math.max(distance * 40, 400);
+    ortho.updateProjectionMatrix();
+  };
+
+  const switchProjectionMode = (nextMode: "perspective" | "orthographic") => {
+    if (projectionModeRef.current === nextMode) return;
+    const persp = perspCameraRef.current;
+    const ortho = orthoCameraRef.current;
+    const controls = controlsRef.current;
+    const tc = transformControlsRef.current;
+    if (!persp || !ortho || !controls) {
+      projectionModeRef.current = nextMode;
+      setProjectionMode(nextMode);
+      return;
+    }
+
+    if (cameraAnimCancelRef.current) {
+      cameraAnimCancelRef.current();
+      cameraAnimCancelRef.current = null;
+    }
+
+    const target = controls.target;
+    const aspect = getViewportAspect();
+    const fovRad = THREE.MathUtils.degToRad(persp.fov * 0.5);
+
+    if (nextMode === "orthographic") {
+      const dist = Math.max(persp.position.distanceTo(target), 0.05);
+      const halfH = Math.tan(fovRad) * dist;
+      ortho.position.copy(persp.position);
+      ortho.quaternion.copy(persp.quaternion);
+      ortho.up.copy(persp.up);
+      applyOrthoFrustum(ortho, halfH, aspect, dist);
+      cameraRef.current = ortho;
+      controls.object = ortho;
+      if (tc) tc.camera = ortho;
+    } else {
+      const visibleHalfH =
+        ((ortho.top - ortho.bottom) * 0.5) / Math.max(ortho.zoom, 1e-4);
+      const dist = Math.max(visibleHalfH / Math.tan(fovRad), 0.05);
+      const dir = ortho.position.clone().sub(target);
+      if (dir.lengthSq() < 1e-6) dir.set(0.82, 0.58, 0.92);
+      dir.normalize();
+      persp.aspect = aspect;
+      persp.position.copy(target).addScaledVector(dir, dist);
+      persp.up.copy(ortho.up);
+      persp.near = THREE.MathUtils.clamp(dist * 0.01, 0.002, 0.08);
+      persp.far = Math.max(dist * 60, 300);
+      persp.updateProjectionMatrix();
+      cameraRef.current = persp;
+      controls.object = persp;
+      if (tc) tc.camera = persp;
+    }
+
+    const prevDamping = controls.enableDamping;
+    controls.enableDamping = false;
+    controls.update();
+    controls.enableDamping = prevDamping;
+
+    projectionModeRef.current = nextMode;
+    setProjectionMode(nextMode);
+  };
 
   const fitCamera = () => {
     const bounds = frameBoundsRef.current;
     const camera = cameraRef.current;
+    const persp = perspCameraRef.current;
     const controls = controlsRef.current;
     if (!bounds || !camera || !controls) return;
-    const fovRad = (camera.fov * Math.PI) / 180;
+    const fov = persp?.fov ?? 36;
+    const fovRad = (fov * Math.PI) / 180;
     const distance = Math.max(bounds.radius / Math.sin(fovRad / 2), 0.05) * 1.45;
     const dir = new THREE.Vector3(0.82, 0.58, 0.92).normalize();
-    camera.position.copy(bounds.center).addScaledVector(dir, distance);
-    camera.near = THREE.MathUtils.clamp(distance * 0.01, 0.002, 0.08);
-    camera.far = Math.max(distance * 60, 300);
-    camera.updateProjectionMatrix();
     controls.target.copy(bounds.center);
+    if (camera instanceof THREE.OrthographicCamera) {
+      const aspect = getViewportAspect();
+      const halfH = Math.max(bounds.radius * 1.18, (bounds.radius * 1.18) / Math.max(aspect, 0.25));
+      camera.position.copy(bounds.center).addScaledVector(dir, distance);
+      applyOrthoFrustum(camera, halfH, aspect, distance);
+    } else {
+      camera.position.copy(bounds.center).addScaledVector(dir, distance);
+      camera.near = THREE.MathUtils.clamp(distance * 0.01, 0.002, 0.08);
+      camera.far = Math.max(distance * 60, 300);
+      camera.updateProjectionMatrix();
+    }
     controls.maxDistance = distance * 14;
     // Allow zooming right up to fine CAD features (holes, threads, chamfers)
     controls.minDistance = Math.max(bounds.radius * 0.008, 0.005);
@@ -435,6 +1330,7 @@ export function Viewport3D({
 
   const animateCameraToView = (view: GizmoViewId) => {
     const camera = cameraRef.current;
+    const persp = perspCameraRef.current;
     const controls = controlsRef.current;
     if (!camera || !controls) return;
 
@@ -447,8 +1343,9 @@ export function Viewport3D({
     const target = controls.target.clone();
     const currentOffset = camera.position.clone().sub(target);
     const bounds = frameBoundsRef.current;
+    const fov = persp?.fov ?? 36;
     const fallbackDist = bounds
-      ? Math.max(bounds.radius / Math.sin(((camera.fov * Math.PI) / 180) / 2), 0.05) * 1.45
+      ? Math.max(bounds.radius / Math.sin(((fov * Math.PI) / 180) / 2), 0.05) * 1.45
       : 6.5;
     const distance =
       currentOffset.length() > 0.02 ? currentOffset.length() : fallbackDist;
@@ -539,7 +1436,8 @@ export function Viewport3D({
     });
     if (!found || box.isEmpty()) return;
     const sphere = box.getBoundingSphere(new THREE.Sphere());
-    const fovRad = (camera.fov * Math.PI) / 180;
+    const fov = perspCameraRef.current?.fov ?? 36;
+    const fovRad = (fov * Math.PI) / 180;
     const radius = Math.max(sphere.radius, 0.12);
     const distance = (radius / Math.sin(fovRad / 2)) * 1.65;
     const currentDir = camera.position.clone().sub(controls.target);
@@ -551,8 +1449,14 @@ export function Viewport3D({
     controls.target.copy(sphere.center);
     controls.minDistance = Math.min(controls.minDistance, Math.max(radius * 0.015, 0.005));
     controls.maxDistance = Math.max(controls.maxDistance, distance * 14);
-    camera.near = THREE.MathUtils.clamp(distance * 0.01, 0.002, 0.08);
-    camera.updateProjectionMatrix();
+    if (camera instanceof THREE.OrthographicCamera) {
+      const aspect = getViewportAspect();
+      const halfH = Math.max(radius * 1.3, (radius * 1.3) / Math.max(aspect, 0.25));
+      applyOrthoFrustum(camera, halfH, aspect, distance);
+    } else {
+      camera.near = THREE.MathUtils.clamp(distance * 0.01, 0.002, 0.08);
+      camera.updateProjectionMatrix();
+    }
     controls.update();
   };
 
@@ -717,6 +1621,134 @@ export function Viewport3D({
     }
   };
 
+  const applyLocalAffineTransform = (
+    targetPartNames: string[],
+    transform: PartTransformPayload
+  ): boolean => {
+    const metrics = metricsRef.current;
+    const group = modelGroupRef.current;
+    if (!metrics || !group || !isPureAffineTransform(transform) || targetPartNames.length === 0) {
+      return false;
+    }
+
+    const nameSet = new Set(targetPartNames);
+    const targetMeshes: THREE.Mesh[] = [];
+    group.traverse((obj) => {
+      if (
+        obj instanceof THREE.Mesh &&
+        !obj.userData.isSelectionOutline &&
+        typeof obj.userData.scultaPartName === "string" &&
+        nameSet.has(obj.userData.scultaPartName)
+      ) {
+        targetMeshes.push(obj);
+      }
+    });
+    if (targetMeshes.length === 0) return false;
+
+    metrics.root.updateMatrixWorld(true);
+    const deltaWorld = new THREE.Matrix4();
+    const vs = metrics.visualScale;
+
+    const getWorldPivot = (pc?: [number, number, number]): THREE.Vector3 => {
+      if (pc) {
+        return metrics.root.localToWorld(new THREE.Vector3(pc[0], pc[2], -pc[1]));
+      }
+      const b = new THREE.Box3();
+      for (const m of targetMeshes) b.expandByObject(m);
+      return b.getCenter(new THREE.Vector3());
+    };
+
+    if (transform.move) {
+      const [dx, dy, dz] = transform.move;
+      if (Math.abs(dx) > 1e-6 || Math.abs(dy) > 1e-6 || Math.abs(dz) > 1e-6) {
+        const tMat = new THREE.Matrix4().makeTranslation(dx * vs, dz * vs, -dy * vs);
+        deltaWorld.premultiply(tMat);
+      }
+    }
+
+    if (transform.rot) {
+      const [rx, ry, rz] = transform.rot;
+      if (Math.abs(rx) > 1e-6 || Math.abs(ry) > 1e-6 || Math.abs(rz) > 1e-6) {
+        const qSculta = new THREE.Quaternion().setFromEuler(
+          new THREE.Euler(
+            THREE.MathUtils.degToRad(rx),
+            THREE.MathUtils.degToRad(ry),
+            THREE.MathUtils.degToRad(rz),
+            "ZYX"
+          )
+        );
+        const qThree = new THREE.Quaternion(qSculta.x, qSculta.z, -qSculta.y, qSculta.w).normalize();
+        const pw = getWorldPivot(transform.pivotCenter);
+        const toOrig = new THREE.Matrix4().makeTranslation(-pw.x, -pw.y, -pw.z);
+        const rotMat = new THREE.Matrix4().makeRotationFromQuaternion(qThree);
+        const back = new THREE.Matrix4().makeTranslation(pw.x, pw.y, pw.z);
+        const step = new THREE.Matrix4().multiplyMatrices(back, rotMat).multiply(toOrig);
+        deltaWorld.premultiply(step);
+      }
+    }
+
+    if (transform.scale) {
+      const [sx, sy, sz] = transform.scale;
+      if (Math.abs(sx - 1) > 1e-6 || Math.abs(sy - 1) > 1e-6 || Math.abs(sz - 1) > 1e-6) {
+        const pw = getWorldPivot(transform.pivotCenter);
+        const toOrig = new THREE.Matrix4().makeTranslation(-pw.x, -pw.y, -pw.z);
+        const scaleMat = new THREE.Matrix4().makeScale(sx, sz, sy);
+        const back = new THREE.Matrix4().makeTranslation(pw.x, pw.y, pw.z);
+        const step = new THREE.Matrix4().multiplyMatrices(back, scaleMat).multiply(toOrig);
+        deltaWorld.premultiply(step);
+      }
+    }
+
+    const nextWorld = new THREE.Matrix4();
+    const nextLocal = new THREE.Matrix4();
+    const parentWorldInv = new THREE.Matrix4();
+
+    for (const mesh of targetMeshes) {
+      mesh.updateMatrixWorld(true);
+      if (mesh.parent) {
+        parentWorldInv.copy(mesh.parent.matrixWorld).invert();
+      } else {
+        parentWorldInv.identity();
+      }
+      nextWorld.multiplyMatrices(deltaWorld, mesh.matrixWorld);
+      nextLocal.multiplyMatrices(parentWorldInv, nextWorld);
+      nextLocal.decompose(mesh.position, mesh.quaternion, mesh.scale);
+      mesh.updateMatrixWorld(true);
+    }
+
+    const finalBox = new THREE.Box3().setFromObject(group);
+    if (!finalBox.isEmpty()) {
+      const sphere = finalBox.getBoundingSphere(new THREE.Sphere());
+      frameBoundsRef.current = {
+        center: sphere.center.clone(),
+        radius: Math.max(sphere.radius, 0.5),
+      };
+    }
+
+    repositionTransformPivot();
+    captureAnimationSnapshot();
+    return true;
+  };
+
+  useEffect(() => {
+    if (!actionsRef) return;
+    actionsRef.current = {
+      applyLocalTransform: applyLocalAffineTransform,
+      skipGlbReloadForRevision: (rev: number) => {
+        if (rev > 0) {
+          skipGlbReloadRevisionsRef.current.add(rev);
+          if (skipGlbReloadRevisionsRef.current.size > 24) {
+            const first = skipGlbReloadRevisionsRef.current.values().next().value;
+            if (typeof first === "number") skipGlbReloadRevisionsRef.current.delete(first);
+          }
+        }
+      },
+    };
+    return () => {
+      if (actionsRef) actionsRef.current = null;
+    };
+  });
+
   useEffect(() => {
     repositionTransformPivot();
   }, [
@@ -773,7 +1805,18 @@ export function Viewport3D({
         return;
       }
 
-      if (e.key === "Escape" && !alignOpen && !stepOpen && !partsOpen && !transformOpen) {
+      if (
+        e.key === "Escape" &&
+        !alignOpen &&
+        !stepOpen &&
+        !partsOpen &&
+        !materialOpen &&
+        !transformOpen
+      ) {
+        if (isFullscreen) {
+          setIsFullscreen(false);
+          return;
+        }
         if (transformModeRef.current) {
           setTransformMode(null);
           return;
@@ -861,7 +1904,7 @@ export function Viewport3D({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [mode, alignOpen, stepOpen, partsOpen, transformOpen, isBusy, glbAvailable]);
+  }, [mode, alignOpen, stepOpen, partsOpen, materialOpen, transformOpen, isFullscreen, isBusy, glbAvailable]);
 
   // Reset manual step override when unit changes so step remains sensible
   useEffect(() => {
@@ -963,8 +2006,21 @@ export function Viewport3D({
     scene.fog = new THREE.Fog("#DFE4EC", 22, 68);
     sceneRef.current = scene;
 
-    const camera = new THREE.PerspectiveCamera(36, width / height, 0.01, 200);
+    const aspect = width / height;
+    const camera = new THREE.PerspectiveCamera(36, aspect, 0.01, 200);
     camera.position.set(4, 3, 5);
+    const orthoHalfH = 2.4;
+    const orthoCamera = new THREE.OrthographicCamera(
+      -orthoHalfH * aspect,
+      orthoHalfH * aspect,
+      orthoHalfH,
+      -orthoHalfH,
+      -200,
+      400
+    );
+    orthoCamera.position.copy(camera.position);
+    perspCameraRef.current = camera;
+    orthoCameraRef.current = orthoCamera;
     cameraRef.current = camera;
 
     let renderer: THREE.WebGLRenderer;
@@ -1073,11 +2129,26 @@ export function Viewport3D({
     controls.zoomSpeed = 1.15;
     controls.minDistance = 0.005;
     controls.maxDistance = 160;
+    controls.minZoom = 0.05;
+    controls.maxZoom = 40;
     controls.target.set(0, 0, 0);
     const handleControlsStart = () => {
       if (cameraAnimCancelRef.current) {
         cameraAnimCancelRef.current();
         cameraAnimCancelRef.current = null;
+      }
+      // Yield turntable camera control immediately when the user orbits manually
+      if (
+        animStateRef.current.open &&
+        animStateRef.current.source === "spec" &&
+        animSpecRef.current?.mode === "turntable"
+      ) {
+        animTurntableOffsetRef.current = null;
+        animTurntableTargetRef.current = null;
+        if (animStateRef.current.playing) {
+          animStateRef.current.playing = false;
+          setAnimPlaying(false);
+        }
       }
     };
     controls.addEventListener("start", handleControlsStart);
@@ -1268,6 +2339,11 @@ export function Viewport3D({
       const dragging = Boolean(event.value);
       controls.enabled = !dragging;
       if (dragging) {
+        if (animStateRef.current.open) {
+          animStateRef.current.playing = false;
+          setAnimPlaying(false);
+          restoreAnimationTransforms();
+        }
         isDraggingGizmoRef.current = true;
         const activeMode = transformModeRef.current || "translate";
         const activeParts = Array.from(selectedSetRef.current).filter((n) =>
@@ -1345,6 +2421,12 @@ export function Viewport3D({
         }, 0);
         setDragHudText(null);
 
+        if (previewThrottleTimerRef.current !== null) {
+          window.clearTimeout(previewThrottleTimerRef.current);
+          previewThrottleTimerRef.current = null;
+        }
+        pendingPreviewArgsRef.current = null;
+
         const finished = dragState;
         dragState = null;
         if (!finished) return;
@@ -1353,9 +2435,22 @@ export function Viewport3D({
           const payload = finished.lastPayload;
           const names = finished.partNames;
           const targets = finished.targets;
+          if (modelGroupRef.current) {
+            const finalBox = new THREE.Box3().setFromObject(modelGroupRef.current);
+            if (!finalBox.isEmpty()) {
+              const sphere = finalBox.getBoundingSphere(new THREE.Sphere());
+              frameBoundsRef.current = {
+                center: sphere.center.clone(),
+                radius: Math.max(sphere.radius, 0.5),
+              };
+            }
+          }
+          captureAnimationSnapshot();
+          repositionTransformPivot();
           void onTransformPartsRef.current(names, payload).then((ok) => {
             if (!ok) {
               restoreDragTargets(targets);
+              captureAnimationSnapshot();
               onPreviewTransformCodeRef.current?.(null, null);
               repositionTransformPivot();
             }
@@ -1389,10 +2484,23 @@ export function Viewport3D({
       dragState.lastPayload = payload;
       dragState.hasDelta = hasDelta;
       setDragHudText(hud);
-      onPreviewTransformCodeRef.current?.(
-        hasDelta ? dragState.partNames : null,
-        hasDelta ? payload : null
-      );
+
+      if (onPreviewTransformCodeRef.current) {
+        pendingPreviewArgsRef.current = {
+          names: hasDelta ? dragState.partNames : null,
+          payload: hasDelta ? payload : null,
+        };
+        if (previewThrottleTimerRef.current === null) {
+          previewThrottleTimerRef.current = window.setTimeout(() => {
+            previewThrottleTimerRef.current = null;
+            const latest = pendingPreviewArgsRef.current;
+            pendingPreviewArgsRef.current = null;
+            if (latest && isDraggingGizmoRef.current) {
+              onPreviewTransformCodeRef.current?.(latest.names, latest.payload);
+            }
+          }, 70);
+        }
+      }
     };
 
     transformControls.addEventListener("dragging-changed", handleTcDraggingChanged);
@@ -1412,7 +2520,7 @@ export function Viewport3D({
       if (rect.width <= 0 || rect.height <= 0) return null;
       pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
       pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
-      raycaster.setFromCamera(pointer, camera);
+      raycaster.setFromCamera(pointer, cameraRef.current || camera);
 
       const candidates: THREE.Mesh[] = [];
       group.traverse((node) => {
@@ -1488,15 +2596,62 @@ export function Viewport3D({
     let animId = 0;
     const renderLoop = () => {
       animId = window.requestAnimationFrame(renderLoop);
-      controls.update();
-      // Dynamically adjust near plane based on distance to avoid clipping close-ups while keeping depth precision
-      const camDist = camera.position.distanceTo(controls.target);
-      const nextNear = THREE.MathUtils.clamp(camDist * 0.01, 0.001, 0.08);
-      if (Math.abs(nextNear - camera.near) / Math.max(camera.near, 1e-6) > 0.15) {
-        camera.near = nextNear;
-        camera.updateProjectionMatrix();
+      const aState = animStateRef.current;
+      if (aState.open && aState.playing && aState.viewportMode === "3d") {
+        const now = performance.now();
+        const dt = Math.min(Math.max((now - aState.lastFrameMs) / 1000, 0), 0.05);
+        aState.lastFrameMs = now;
+        const dur = Math.max(aState.duration, 0.1);
+        const step = (dt * aState.speed) / dur;
+        let nextP = aState.progress + step * aState.pingPongDir;
+        let ended = false;
+
+        const isExplodeSpec =
+          aState.source === "spec" && animSpecRef.current?.mode === "explode";
+        if (isExplodeSpec && aState.loop) {
+          if (nextP >= 1) {
+            nextP = 1;
+            aState.pingPongDir = -1;
+          } else if (nextP <= 0) {
+            nextP = 0;
+            aState.pingPongDir = 1;
+          }
+        } else if (nextP >= 1) {
+          if (aState.loop) {
+            nextP = nextP % 1;
+          } else {
+            nextP = 1;
+            ended = true;
+          }
+        } else if (nextP < 0) {
+          nextP = 0;
+          aState.pingPongDir = 1;
+        }
+
+        aState.progress = nextP;
+        applyAnimationFrame(aState.source, nextP, aState.intensity);
+
+        if (ended) {
+          aState.playing = false;
+          setAnimProgress(1);
+          setAnimPlaying(false);
+        } else if (now - aState.lastUiSyncMs >= 65) {
+          aState.lastUiSyncMs = now;
+          setAnimProgress(nextP);
+        }
       }
-      renderer.render(scene, camera);
+      controls.update();
+      const activeCam = cameraRef.current || camera;
+      // Dynamically adjust near plane based on distance in perspective mode to avoid clipping close-ups
+      if (activeCam instanceof THREE.PerspectiveCamera) {
+        const camDist = activeCam.position.distanceTo(controls.target);
+        const nextNear = THREE.MathUtils.clamp(camDist * 0.01, 0.001, 0.08);
+        if (Math.abs(nextNear - activeCam.near) / Math.max(activeCam.near, 1e-6) > 0.15) {
+          activeCam.near = nextNear;
+          activeCam.updateProjectionMatrix();
+        }
+      }
+      renderer.render(scene, activeCam);
     };
     renderLoop();
 
@@ -1506,14 +2661,23 @@ export function Viewport3D({
       const w = entry.contentRect.width;
       const h = entry.contentRect.height;
       if (w < 10 || h < 10) return;
-      camera.aspect = w / h;
+      const nextAspect = w / h;
+      camera.aspect = nextAspect;
       camera.updateProjectionMatrix();
+      const halfH = (orthoCamera.top - orthoCamera.bottom) * 0.5;
+      orthoCamera.left = -halfH * nextAspect;
+      orthoCamera.right = halfH * nextAspect;
+      orthoCamera.updateProjectionMatrix();
       renderer.setSize(w, h);
     });
     ro.observe(container);
 
     return () => {
       window.cancelAnimationFrame(animId);
+      if (previewThrottleTimerRef.current !== null) {
+        window.clearTimeout(previewThrottleTimerRef.current);
+        previewThrottleTimerRef.current = null;
+      }
       if (cameraAnimCancelRef.current) {
         cameraAnimCancelRef.current();
         cameraAnimCancelRef.current = null;
@@ -1543,6 +2707,8 @@ export function Viewport3D({
       }
       rendererRef.current = null;
       sceneRef.current = null;
+      perspCameraRef.current = null;
+      orthoCameraRef.current = null;
       cameraRef.current = null;
       controlsRef.current = null;
       transformControlsRef.current = null;
@@ -1551,6 +2717,16 @@ export function Viewport3D({
       gridGroupRef.current = null;
       axesRef.current = null;
       metricsRef.current = null;
+      if (animActionRef.current) {
+        animActionRef.current.stop();
+        animActionRef.current = null;
+      }
+      if (animMixerRef.current) {
+        animMixerRef.current.stopAllAction();
+        animMixerRef.current = null;
+      }
+      animClipsRef.current = [];
+      animSnapshotRef.current = null;
       outlineObjectsRef.current = [];
       featureEdgesRef.current = [];
       meshMaterialEntriesRef.current = [];
@@ -1578,13 +2754,69 @@ export function Viewport3D({
 
   // Re-apply model alignment immediately when alignment toggles or loaded model change
   useEffect(() => {
+    const isTurntableSpec =
+      animStateRef.current.source === "spec" && animSpecRef.current?.mode === "turntable";
+    const wasPlaying = animStateRef.current.open && animStateRef.current.playing;
+    if (animStateRef.current.open && !isTurntableSpec) {
+      restoreAnimationTransforms();
+    }
     applyAlignmentToModel();
+    captureAnimationSnapshot();
+    if (animStateRef.current.open && !isTurntableSpec) {
+      applyAnimationFrame(
+        animStateRef.current.source,
+        animStateRef.current.progress,
+        animStateRef.current.intensity
+      );
+      if (wasPlaying) {
+        animStateRef.current.lastFrameMs = performance.now();
+      }
+    }
   }, [alignBottom, centerOrigin, snapToGrid, effectiveGridStep, modelLoadTick]);
 
-  // Switch between original materials and distinct CAD part coloring mode
+  // Switch between custom material overrides, original materials, and CAD part coloring mode
   useEffect(() => {
     for (const entry of meshMaterialEntriesRef.current) {
-      const targetMats = partColorMode || entry.hasDefaultMat ? entry.cadMats : entry.origMats;
+      const override = entry.partName ? partMaterialOverrides[entry.partName] : undefined;
+      let targetMats: THREE.Material[];
+      if (override) {
+        const nextKey = `${override.color}|${override.metalness}|${override.roughness}|${override.opacity}`;
+        if (!entry.customMats || entry.customKey !== nextKey) {
+          if (entry.customMats) {
+            for (const oldMat of entry.customMats) {
+              oldMat.dispose();
+            }
+          }
+          const isTransparent = override.opacity < 0.99;
+          entry.customMats = entry.origMats.map((m) => {
+            if (m instanceof THREE.MeshStandardMaterial) {
+              const cloned = m.clone();
+              cloned.color.set(override.color);
+              cloned.metalness = override.metalness;
+              cloned.roughness = override.roughness;
+              cloned.opacity = override.opacity;
+              cloned.transparent = isTransparent;
+              cloned.depthWrite = !isTransparent;
+              cloned.envMapIntensity = override.metalness > 0.5 ? 1.0 : 0.72;
+              cloned.wireframe = wireframe;
+              cloned.needsUpdate = true;
+              return cloned;
+            }
+            return m.clone();
+          });
+          entry.customKey = nextKey;
+        }
+        targetMats = entry.customMats;
+      } else {
+        if (entry.customMats) {
+          for (const oldMat of entry.customMats) {
+            oldMat.dispose();
+          }
+          entry.customMats = undefined;
+          entry.customKey = undefined;
+        }
+        targetMats = partColorMode || entry.hasDefaultMat ? entry.cadMats : entry.origMats;
+      }
       for (const m of targetMats) {
         if ("wireframe" in m) {
           (m as THREE.MeshStandardMaterial).wireframe = wireframe;
@@ -1593,7 +2825,7 @@ export function Viewport3D({
       }
       entry.mesh.material = entry.isArray ? targetMats : targetMats[0];
     }
-  }, [partColorMode, wireframe, modelLoadTick]);
+  }, [partColorMode, wireframe, partMaterialOverrides, modelLoadTick]);
 
   // Apply local viewport hide/show visibility on meshes & CAD feature edge lines
   useEffect(() => {
@@ -1628,6 +2860,20 @@ export function Viewport3D({
     const group = modelGroupRef.current;
     const scene = sceneRef.current;
     if (!group || !scene) return;
+
+    const currentGlbSourceKey: "sculta" | "bob" = glbUrlOverride ? "bob" : "sculta";
+    if (
+      glbAvailable &&
+      revision > 0 &&
+      prevGlbSourceKeyRef.current === currentGlbSourceKey &&
+      skipGlbReloadRevisionsRef.current.has(revision) &&
+      group.children.length > 0 &&
+      metricsRef.current !== null
+    ) {
+      skipGlbReloadRevisionsRef.current.delete(revision);
+      return;
+    }
+    prevGlbSourceKeyRef.current = currentGlbSourceKey;
 
     const clearOutlinesAndTints = () => {
       for (const outlineObj of outlineObjectsRef.current) {
@@ -1666,6 +2912,9 @@ export function Viewport3D({
       for (const entry of meshMaterialEntriesRef.current) {
         for (const m of entry.origMats) disposedMats.add(m);
         for (const m of entry.cadMats) disposedMats.add(m);
+        if (entry.customMats) {
+          for (const m of entry.customMats) disposedMats.add(m);
+        }
       }
       meshMaterialEntriesRef.current = [];
       while (group.children.length > 0) {
@@ -1699,6 +2948,19 @@ export function Viewport3D({
         revealCleanupRef.current();
         revealCleanupRef.current = null;
       }
+      if (animActionRef.current) {
+        animActionRef.current.stop();
+        animActionRef.current = null;
+      }
+      if (animMixerRef.current) {
+        animMixerRef.current.stopAllAction();
+        animMixerRef.current = null;
+      }
+      animClipsRef.current = [];
+      animSnapshotRef.current = null;
+      setAnimClips([]);
+      setAnimPlaying(false);
+      setAnimOpen(false);
       clearOutlinesAndTints();
       disposeGroupChildren();
       metricsRef.current = null;
@@ -1712,7 +2974,7 @@ export function Viewport3D({
     setLoadingModel(true);
     setLoadError(null);
 
-    const url = buildExportUrl("glb", { revision });
+    const url = glbUrlOverride || buildExportUrl("glb", { revision });
     const loader = new GLTFLoader();
     loader.load(
       url,
@@ -1862,6 +3124,14 @@ export function Viewport3D({
           revealCleanupRef.current();
           revealCleanupRef.current = null;
         }
+        if (animActionRef.current) {
+          animActionRef.current.stop();
+          animActionRef.current = null;
+        }
+        if (animMixerRef.current) {
+          animMixerRef.current.stopAllAction();
+          animMixerRef.current = null;
+        }
         clearOutlinesAndTints();
         disposeGroupChildren();
 
@@ -1880,8 +3150,44 @@ export function Viewport3D({
 
         group.add(root);
         renderedPartNamesRef.current = loadedPartNames;
+
+        // Capture embedded GLB animation clips if present
+        const embeddedClips = Array.isArray(gltf.animations) ? gltf.animations : [];
+        animClipsRef.current = embeddedClips;
+        if (embeddedClips.length > 0) {
+          animMixerRef.current = new THREE.AnimationMixer(root);
+          setAnimClips(
+            embeddedClips.map((c, idx) => {
+              const rawTimes = new Set<number>();
+              for (const track of c.tracks || []) {
+                const times = track?.times;
+                if (!times) continue;
+                for (let ti = 0; ti < times.length; ti++) {
+                  const tv = Number(times[ti]);
+                  if (Number.isFinite(tv) && tv >= 0) {
+                    rawTimes.add(Number(tv.toFixed(3)));
+                  }
+                }
+              }
+              const keyframeTimes = Array.from(rawTimes)
+                .sort((a, b) => a - b)
+                .slice(0, 48);
+              return {
+                index: idx,
+                name: c.name || `Clip ${idx + 1}`,
+                duration: c.duration || 0,
+                keyframeTimes,
+              };
+            })
+          );
+        } else {
+          setAnimClips([]);
+          setAnimSource((prev) => (prev.startsWith("clip:") ? "spec" : prev));
+        }
+
         setModelLoadTick((n) => n + 1);
         applyAlignmentToModel();
+        captureAnimationSnapshot();
         rebuildGrid();
         scene.fog = new THREE.Fog("#DFE4EC", 22, 68);
 
@@ -2013,7 +3319,7 @@ export function Viewport3D({
     return () => {
       cancelled = true;
     };
-  }, [revision, glbAvailable]);
+  }, [revision, glbAvailable, glbUrlOverride]);
 
   // Apply crisp dual-layer CAD selection outline + subtle emissive highlight
   useEffect(() => {
@@ -2092,7 +3398,7 @@ export function Viewport3D({
       obj.add(xrayLines);
       outlineObjectsRef.current.push(xrayLines);
     });
-  }, [multiSelectedParts, partColorMode, wireframe, modelLoadTick]);
+  }, [multiSelectedParts, partColorMode, wireframe, partMaterialOverrides, modelLoadTick]);
 
   const applyCustomStep = () => {
     const val = Number(customStepInput.trim());
@@ -2104,6 +3410,28 @@ export function Viewport3D({
   };
 
   const getSelectedPartPivotCenter = (partName: string): [number, number, number] | undefined => {
+    const group = modelGroupRef.current;
+    const root = metricsRef.current?.root;
+    if (group && root) {
+      const box = new THREE.Box3();
+      let found = false;
+      group.traverse((obj) => {
+        if (
+          obj instanceof THREE.Mesh &&
+          !obj.userData.isSelectionOutline &&
+          obj.userData.scultaPartName === partName
+        ) {
+          box.expandByObject(obj);
+          found = true;
+        }
+      });
+      if (found && !box.isEmpty()) {
+        root.updateMatrixWorld(true);
+        const worldCenter = box.getCenter(new THREE.Vector3());
+        const localCenter = root.worldToLocal(worldCenter);
+        return [localCenter.x, -localCenter.z, localCenter.y];
+      }
+    }
     const info = parts[partName];
     if (!info) return undefined;
     return [
@@ -2145,27 +3473,44 @@ export function Viewport3D({
     setScaleInput(formatTunedValue(rawNext, shiftInteger ? 0 : 2));
   };
 
+  const dispatchOptimisticNumericTransform = (
+    partName: string,
+    payload: PartTransformPayload
+  ) => {
+    if (onTransformPartsRef.current) {
+      const applied = applyLocalAffineTransform([partName], payload);
+      const inv = applied ? invertAffineTransform(payload) : null;
+      void onTransformPartsRef.current([partName], payload).then((ok) => {
+        if (!ok && inv) {
+          applyLocalAffineTransform([partName], inv);
+        }
+      });
+      return;
+    }
+    onTransformPartRef.current?.(partName, payload);
+  };
+
   const handleApplyMove = () => {
-    if (!selectedPart || !onTransformPart) return;
+    if (!selectedPart || (!onTransformPart && !onTransformParts)) return;
     const vals: [number, number, number] = [
       Number(moveInputs[0]) || 0,
       Number(moveInputs[1]) || 0,
       Number(moveInputs[2]) || 0,
     ];
     if (vals[0] === 0 && vals[1] === 0 && vals[2] === 0) return;
-    onTransformPart(selectedPart, { move: vals });
+    dispatchOptimisticNumericTransform(selectedPart, { move: vals });
     setMoveInputs(["0", "0", "0"]);
   };
 
   const handleApplyRot = () => {
-    if (!selectedPart || !onTransformPart) return;
+    if (!selectedPart || (!onTransformPart && !onTransformParts)) return;
     const vals: [number, number, number] = [
       Number(rotInputs[0]) || 0,
       Number(rotInputs[1]) || 0,
       Number(rotInputs[2]) || 0,
     ];
     if (vals[0] === 0 && vals[1] === 0 && vals[2] === 0) return;
-    onTransformPart(selectedPart, {
+    dispatchOptimisticNumericTransform(selectedPart, {
       rot: vals,
       pivotCenter: getSelectedPartPivotCenter(selectedPart),
     });
@@ -2173,10 +3518,10 @@ export function Viewport3D({
   };
 
   const handleApplyScale = () => {
-    if (!selectedPart || !onTransformPart) return;
+    if (!selectedPart || (!onTransformPart && !onTransformParts)) return;
     const s = Number(scaleInput);
     if (!Number.isFinite(s) || s <= 0 || s === 1) return;
-    onTransformPart(selectedPart, {
+    dispatchOptimisticNumericTransform(selectedPart, {
       scale: [s, s, s],
       pivotCenter: getSelectedPartPivotCenter(selectedPart),
     });
@@ -2212,13 +3557,93 @@ export function Viewport3D({
     onDuplicatePart(selectedPart, offset);
   };
 
-  const pngUrl = glbAvailable
-    ? buildExportUrl("png", { revision, view: renderView, size: 768 })
-    : "";
-  const svgUrl = glbAvailable ? buildExportUrl("svg", { revision }) : "";
+  const pngUrl =
+    pngUrlOverride !== undefined
+      ? pngUrlOverride
+      : glbAvailable
+        ? buildExportUrl("png", { revision, view: renderView, size: 768 })
+        : "";
+  const svgUrl =
+    svgUrlOverride !== undefined
+      ? svgUrlOverride
+      : glbAvailable
+        ? buildExportUrl("svg", { revision })
+        : "";
+
+  const materialTargetParts = selectedList.length > 0 ? selectedList : partNames;
+  const materialTargetLabel =
+    selectedList.length === 1
+      ? selectedList[0]
+      : selectedList.length > 1
+        ? t(`已选 ${selectedList.length} 个零件`, `${selectedList.length} selected`)
+        : t(`全部零件 (${partNames.length})`, `All parts (${partNames.length})`);
+  const primaryMaterialOverride: PartMaterialOverride | null =
+    (selectedList.length > 0 ? partMaterialOverrides[selectedList[0]] : undefined) ??
+    (materialTargetParts.length > 0
+      ? partMaterialOverrides[materialTargetParts[0]] ?? null
+      : null);
+  const hasTargetMaterialOverride = materialTargetParts.some(
+    (name) => Boolean(partMaterialOverrides[name])
+  );
+  const materialOverrideCount = Object.keys(partMaterialOverrides).length;
+
+  const handleApplyMaterialPreset = (preset: MaterialPresetDef) => {
+    if (materialTargetParts.length === 0) return;
+    setPartMaterialOverrides((prev) => {
+      const next = { ...prev };
+      for (const name of materialTargetParts) {
+        next[name] = {
+          presetId: preset.id,
+          color: preset.color,
+          metalness: preset.metalness,
+          roughness: preset.roughness,
+          opacity: preset.opacity,
+        };
+      }
+      return next;
+    });
+  };
+
+  const handleApplyMaterialPatch = (patch: Partial<PartMaterialOverride>) => {
+    if (materialTargetParts.length === 0) return;
+    setPartMaterialOverrides((prev) => {
+      const next = { ...prev };
+      for (const name of materialTargetParts) {
+        const base: PartMaterialOverride = prev[name] ?? {
+          color: "#C8CFD6",
+          metalness: 0.14,
+          roughness: 0.56,
+          opacity: 1,
+        };
+        next[name] = { ...base, ...patch };
+      }
+      return next;
+    });
+  };
+
+  const handleResetTargetMaterial = () => {
+    if (materialTargetParts.length === 0) return;
+    setPartMaterialOverrides((prev) => {
+      const next = { ...prev };
+      for (const name of materialTargetParts) {
+        delete next[name];
+      }
+      return next;
+    });
+  };
+
+  const handleResetAllMaterials = () => {
+    setPartMaterialOverrides({});
+  };
 
   return (
-    <div className="relative flex-1 min-w-0 h-full bg-[#DFE4EC] overflow-hidden select-none">
+    <div
+      className={
+        isFullscreen
+          ? "fixed inset-0 z-50 bg-[#DFE4EC] overflow-hidden select-none"
+          : "relative flex-1 min-w-0 h-full bg-[#DFE4EC] overflow-hidden select-none"
+      }
+    >
       {/* Three.js Canvas (kept mounted so camera state persists smoothly) */}
       <div
         ref={containerRef}
@@ -2234,8 +3659,8 @@ export function Viewport3D({
           </p>
           <p className="text-xs text-[#64748B] mb-4 max-w-xs">
             {t(
-              "可切换至 Sculta 内置纯 Rust 渲染的四视图 PNG 或工程蓝图 SVG 查看模型。",
-              "Switch to Sculta's built-in Rust quad-view PNG or blueprint SVG to inspect the model."
+              `可切换至 ${engineLabel} 四视图 PNG 或工程蓝图 SVG 查看模型。`,
+              `Switch to ${engineLabel} quad-view PNG or blueprint SVG to inspect the model.`
             )}
           </p>
           <button
@@ -2248,14 +3673,14 @@ export function Viewport3D({
         </div>
       )}
 
-      {/* Sculta Built-in Pure-Rust Studio PNG Render */}
+      {/* Built-in Studio / Multi-view PNG Render */}
       {mode === "png" && (
         <div className="absolute inset-0 flex flex-col items-center justify-center p-6 pt-16 pb-16 bg-[#E6E9EE]">
-          {glbAvailable ? (
+          {glbAvailable && pngUrl ? (
             <img
-              key={`${revision}-${renderView}`}
+              key={pngUrl}
               src={pngUrl}
-              alt={`Sculta ${renderView} studio render`}
+              alt={`${engineLabel} ${raytraceToggle?.active ? "path-traced render" : `${renderView} view`}`}
               referrerPolicy="no-referrer"
               className="max-w-full max-h-full object-contain rounded-lg border border-[#D4D9E1] bg-white shadow-sm"
             />
@@ -2265,14 +3690,14 @@ export function Viewport3D({
         </div>
       )}
 
-      {/* Sculta Built-in Vector Blueprint SVG */}
+      {/* Built-in Vector Blueprint SVG */}
       {mode === "svg" && (
         <div className="absolute inset-0 flex flex-col items-center justify-center p-6 pt-16 pb-16 bg-[#E6E9EE]">
-          {glbAvailable ? (
+          {glbAvailable && svgUrl ? (
             <img
-              key={`svg-${revision}`}
+              key={svgUrl}
               src={svgUrl}
-              alt="Sculta dimensioned engineering blueprint"
+              alt={`${engineLabel} dimensioned engineering blueprint`}
               referrerPolicy="no-referrer"
               className="max-w-full max-h-full object-contain rounded-lg border border-[#D4D9E1] bg-white shadow-sm"
             />
@@ -2319,6 +3744,32 @@ export function Viewport3D({
           })}
         </div>
 
+        <button
+          type="button"
+          onClick={() => setIsFullscreen((v) => !v)}
+          className={`flex items-center gap-1.5 px-2.5 py-1.5 bg-white/90 backdrop-blur-sm border rounded-lg shadow-xs text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+            isFullscreen
+              ? "border-[#0F766E] text-[#0F766E] bg-[#F0FDFA]/95 hover:bg-[#CCFBF1]/80"
+              : "border-[#DCE0E6] text-[#374151] hover:text-[#111827] hover:bg-white"
+          }`}
+          title={
+            isFullscreen
+              ? t("退出全屏 (Esc)", "Exit fullscreen (Esc)")
+              : t("全屏展开视口", "Expand viewport fullscreen")
+          }
+          aria-pressed={isFullscreen}
+          aria-label={isFullscreen ? t("退出全屏", "Exit fullscreen") : t("全屏展开", "Fullscreen")}
+        >
+          {isFullscreen ? (
+            <QiCollapseDiagonal size={14} optical className="shrink-0" />
+          ) : (
+            <QiExpandDiagonal size={14} optical className="shrink-0" />
+          )}
+          <span className="hidden sm:inline">
+            {isFullscreen ? t("退出全屏", "Exit") : t("全屏", "Fullscreen")}
+          </span>
+        </button>
+
         {glbAvailable && (
           <div className="px-3 py-1.5 bg-white/88 backdrop-blur-sm border border-[#DCE0E6] rounded-lg text-xs text-[#4B5563] tabular-nums flex items-center gap-2 whitespace-nowrap shadow-xs shrink-0">
             <span>{isEn ? `${partNames.length} part${partNames.length === 1 ? "" : "s"}` : `${partNames.length} 零件`}</span>
@@ -2341,25 +3792,39 @@ export function Viewport3D({
       </div>
 
       {/* Loading / streaming progress indicator */}
-      {(loadingModel || isBusy) && (
-        <div className="absolute top-4 right-4 z-10 flex items-center gap-2 px-3 py-1.5 bg-white/95 backdrop-blur-sm border border-[#DCE0E6] rounded-lg text-xs text-[#374151] shadow-xs max-w-[320px]">
-          <QiLoader size={14} optical className="animate-spin text-[#0F766E] shrink-0" />
-          <span className="truncate whitespace-nowrap">
-            {isStreaming && streamingStageText
-              ? streamingStageText
-              : isBusy
-              ? t("正在生成几何体...", "Generating geometry...")
-              : t("更新模型...", "Updating model...")}
-          </span>
+      {(modelingProgress || loadingModel || isBusy) && (
+        <div className="absolute top-4 right-4 z-10">
+          {modelingProgress ? (
+            <ModelingProgressBar progress={modelingProgress} variant="compact" />
+          ) : (
+            <div className="flex items-center gap-2 px-3 py-1.5 bg-white/95 backdrop-blur-sm border border-[#DCE0E6] rounded-lg text-xs text-[#374151] shadow-xs max-w-[320px]">
+              <QiLoader size={14} optical className="animate-spin text-[#0F766E] shrink-0" />
+              <span className="truncate whitespace-nowrap">
+                {isStreaming && streamingStageText
+                  ? streamingStageText
+                  : isBusy
+                  ? t("正在生成几何体...", "Generating geometry...")
+                  : t("更新模型...", "Updating model...")}
+              </span>
+            </div>
+          )}
         </div>
       )}
 
-      {/* Bottom-center contextual dock (reference, transform gizmo modes, actions, undo/redo) */}
-      {mode === "3d" && glbAvailable && (selectedList.length > 0 || canUndoAction || canRedoAction || dragHudText) && (
-        <div
-          ref={transformPopoverRef}
-          className="absolute bottom-4 left-1/2 -translate-x-1/2 z-20 flex flex-col items-center gap-2 max-w-[calc(100%-240px)]"
-        >
+      {/* Bottom-center contextual dock + optional AnimationPreviewBar stacked without overlap */}
+      {mode === "3d" &&
+        glbAvailable &&
+        (animOpen ||
+          selectedList.length > 0 ||
+          canUndoAction ||
+          canRedoAction ||
+          dragHudText) && (
+          <div
+            ref={transformPopoverRef}
+            className="absolute bottom-4 left-1/2 -translate-x-1/2 z-20 flex flex-col items-center gap-2 max-w-[calc(100%-240px)]"
+          >
+            {(selectedList.length > 0 || canUndoAction || canRedoAction || dragHudText) && (
+              <>
           {/* Live numeric readout while dragging transform gizmo */}
           {dragHudText && (
             <div className="px-3 py-1 bg-[#111827]/92 text-white font-mono text-[11.5px] rounded-lg shadow-sm whitespace-nowrap tabular-nums">
@@ -2736,6 +4201,7 @@ export function Viewport3D({
                       setAlignOpen(false);
                       setStepOpen(false);
                       setPartsOpen(false);
+                      setMaterialOpen(false);
                     }}
                     className={`flex items-center justify-center px-2 h-7 text-[11.5px] font-medium rounded-md transition-colors whitespace-nowrap shrink-0 disabled:opacity-40 ${
                       transformOpen
@@ -2753,6 +4219,28 @@ export function Viewport3D({
                 )}
 
                 <button
+                  ref={materialDockBtnRef}
+                  type="button"
+                  onClick={() => {
+                    setMaterialOpen((v) => !v);
+                    setTransformOpen(false);
+                    setAlignOpen(false);
+                    setStepOpen(false);
+                    setPartsOpen(false);
+                  }}
+                  className={`flex items-center justify-center w-7 h-7 rounded-md transition-colors shrink-0 ${
+                    materialOpen
+                      ? "text-[#0F766E] bg-[#0F766E]/10"
+                      : "text-[#374151] hover:text-[#111827] hover:bg-[#F3F4F6]"
+                  }`}
+                  title={t("切换选中零件材质与颜色", "Change selected part material & color")}
+                  aria-label={t("材质与颜色", "Material & color")}
+                  aria-pressed={materialOpen}
+                >
+                  <QiColorSwatch size={14} optical />
+                </button>
+
+                <button
                   type="button"
                   onClick={() => focusParts(selectedList)}
                   className="flex items-center justify-center w-7 h-7 text-[#374151] hover:text-[#111827] hover:bg-[#F3F4F6] rounded-md transition-colors shrink-0"
@@ -2768,7 +4256,7 @@ export function Viewport3D({
                     disabled={isBusy}
                     onClick={handleDuplicateSelected}
                     className="flex items-center justify-center w-7 h-7 text-[#374151] hover:text-[#111827] hover:bg-[#F3F4F6] rounded-md transition-colors shrink-0 disabled:opacity-40"
-                    title={t("复制零件并同步 Sculta 代码", "Duplicate part & sync Sculta code")}
+                    title={t(`复制零件并同步 ${engineLabel} 代码`, `Duplicate part & sync ${engineLabel} code`)}
                     aria-label={t("复制零件", "Duplicate part")}
                   >
                     <QiCopyPlus size={14} optical />
@@ -2812,7 +4300,7 @@ export function Viewport3D({
                     title={
                       selectedList.length > 1
                         ? t("批量删除选中零件 (Delete)", "Delete selected parts (Delete)")
-                        : t("删除零件并同步 Sculta 代码 (Delete)", "Delete part & sync Sculta code (Delete)")
+                        : t(`删除零件并同步 ${engineLabel} 代码 (Delete)`, `Delete part & sync ${engineLabel} code (Delete)`)
                     }
                     aria-label={t("删除零件", "Delete part")}
                   >
@@ -2865,8 +4353,42 @@ export function Viewport3D({
               </button>
             )}
           </div>
-        </div>
-      )}
+              </>
+            )}
+
+            {animOpen && hasAnimation && (
+              <AnimationPreviewBar
+                spec={animation?.enabled ? animation : null}
+                clips={animClips}
+                activeSource={effectiveAnimSource}
+                onSourceChange={handleAnimSourceChange}
+                playing={animPlaying}
+                onTogglePlay={handleAnimTogglePlay}
+                onReset={handleAnimReset}
+                progress={animProgress}
+                duration={animDuration}
+                onSeek={handleAnimSeek}
+                speed={animSpeed}
+                onSpeedChange={(s) => {
+                  setAnimSpeed(s);
+                  animStateRef.current.speed = s;
+                }}
+                loop={animLoop}
+                onToggleLoop={() =>
+                  setAnimLoop((prev) => {
+                    const next = !prev;
+                    animStateRef.current.loop = next;
+                    return next;
+                  })
+                }
+                intensity={animIntensity}
+                onIntensityChange={handleAnimIntensityChange}
+                partNames={partNames}
+                onClose={handleCloseAnimation}
+              />
+            )}
+          </div>
+        )}
 
       {/* Compact sync notice toast */}
       {(viewportNotice || localNotice) && mode === "3d" && (
@@ -2977,6 +4499,49 @@ export function Viewport3D({
             <QiPalette size={14} optical className="shrink-0" />
             <span>{t("分色", "Colorize")}</span>
           </button>
+
+          {/* Shared PBR material & color preset panel */}
+          <div ref={materialPopoverRef} className="relative">
+            <button
+              type="button"
+              onClick={() => {
+                setMaterialOpen((v) => !v);
+                setAlignOpen(false);
+                setStepOpen(false);
+                setPartsOpen(false);
+                setTransformOpen(false);
+              }}
+              className={`w-full flex items-center justify-center gap-1.5 px-2 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                materialOpen || materialOverrideCount > 0
+                  ? "text-[#0F766E] bg-[#0F766E]/10"
+                  : "text-[#374151] hover:text-[#111827] hover:bg-[#F3F4F6]"
+              }`}
+              title={t(
+                "材质与颜色预设（实时切换选中零件或全部零件外观）",
+                "Material & color presets (live preview on selected or all parts)"
+              )}
+              aria-expanded={materialOpen}
+            >
+              <QiColorSwatch size={14} optical className="shrink-0" />
+              <span>{t("材质", "Material")}</span>
+            </button>
+
+            {materialOpen && (
+              <div className="absolute left-full top-0 ml-2 z-30">
+                <MaterialPresetPanel
+                  targetLabel={materialTargetLabel}
+                  current={primaryMaterialOverride}
+                  hasTargetOverride={hasTargetMaterialOverride}
+                  overrideCount={materialOverrideCount}
+                  onApplyPreset={handleApplyMaterialPreset}
+                  onApplyPatch={handleApplyMaterialPatch}
+                  onResetTarget={handleResetTargetMaterial}
+                  onResetAll={handleResetAllMaterials}
+                  onClose={() => setMaterialOpen(false)}
+                />
+              </div>
+            )}
+          </div>
           <button
             type="button"
             onClick={() => setShowGrid((v) => !v)}
@@ -2990,6 +4555,116 @@ export function Viewport3D({
             <QiGrid size={14} optical className="shrink-0" />
             <span>{t("网格", "Grid")}</span>
           </button>
+          <button
+            type="button"
+            onClick={() => setShowAxes((v) => !v)}
+            className={`flex items-center justify-center gap-1.5 px-2 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              showAxes
+                ? "text-[#0F766E] bg-[#0F766E]/10"
+                : "text-[#374151] hover:text-[#111827] hover:bg-[#F3F4F6]"
+            }`}
+            title={t("显示或隐藏原点坐标轴", "Show or hide origin axes")}
+            aria-pressed={showAxes}
+          >
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.1"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              className="shrink-0"
+              aria-hidden="true"
+            >
+              <path d="M5 4v15h15" />
+              <path d="M5 19l4.2-4.2" />
+              <path d="M12.2 11.8l2.2-2.2" />
+            </svg>
+            <span>{t("坐标轴", "Axes")}</span>
+          </button>
+
+          <span aria-hidden="true" className="h-px w-full bg-[#E5E7EB] my-0.5 shrink-0" />
+
+          <button
+            type="button"
+            onClick={() => switchProjectionMode("perspective")}
+            className={`flex items-center justify-center gap-1.5 px-2 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              projectionMode === "perspective"
+                ? "text-[#0F766E] bg-[#0F766E]/10"
+                : "text-[#374151] hover:text-[#111827] hover:bg-[#F3F4F6]"
+            }`}
+            title={t("透视投影视角（近大远小）", "Perspective projection")}
+            aria-pressed={projectionMode === "perspective"}
+          >
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.1"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              className="shrink-0"
+              aria-hidden="true"
+            >
+              <path d="M4.5 10.5L7.5 6h9l3 4.5" />
+              <rect x="4.5" y="10.5" width="15" height="8" rx="1.6" />
+            </svg>
+            <span>{t("透视", "Persp")}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => switchProjectionMode("orthographic")}
+            className={`flex items-center justify-center gap-1.5 px-2 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              projectionMode === "orthographic"
+                ? "text-[#0F766E] bg-[#0F766E]/10"
+                : "text-[#374151] hover:text-[#111827] hover:bg-[#F3F4F6]"
+            }`}
+            title={t("正交投影视角（平行投影，无透视畸变）", "Orthographic projection (no foreshortening)")}
+            aria-pressed={projectionMode === "orthographic"}
+          >
+            <QiHexagonCube size={14} optical className="shrink-0" />
+            <span>{t("正交", "Ortho")}</span>
+          </button>
+
+          <span aria-hidden="true" className="h-px w-full bg-[#E5E7EB] my-0.5 shrink-0" />
+
+          <button
+            type="button"
+            onClick={handleOpenAnimation}
+            disabled={!hasAnimation}
+            className={`relative flex items-center justify-center gap-1.5 px-2 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              !hasAnimation
+                ? "text-[#9CA3AF] opacity-55 cursor-not-allowed"
+                : animOpen
+                  ? "text-[#0F766E] bg-[#0F766E]/10"
+                  : "text-[#374151] hover:text-[#111827] hover:bg-[#F3F4F6]"
+            }`}
+            title={
+              !hasAnimation
+                ? t(
+                    "当前模型暂无动画。可在 AI 建模对话中要求添加动画效果（如旋转、开合、拆解或装配）。",
+                    "No animation in this model. Ask the AI modeling agent to add animation (e.g., spin, open/close, explode, or assemble)."
+                  )
+                : animOpen
+                  ? t("收起动画时间轴", "Close animation timeline")
+                  : t("打开动画时间轴预览", "Open animation timeline preview")
+            }
+            aria-pressed={hasAnimation ? animOpen : undefined}
+            aria-disabled={!hasAnimation}
+          >
+            <QiMotion size={14} optical className="shrink-0" />
+            <span>{t("动画", "Animate")}</span>
+            {hasAnimation && !animOpen && (
+              <span
+                aria-hidden="true"
+                className="w-1.5 h-1.5 rounded-full bg-[#0F766E] shrink-0"
+              />
+            )}
+          </button>
 
           <span aria-hidden="true" className="h-px w-full bg-[#E5E7EB] my-0.5 shrink-0" />
 
@@ -3001,6 +4676,7 @@ export function Viewport3D({
                 setStepOpen((v) => !v);
                 setAlignOpen(false);
                 setPartsOpen(false);
+                setMaterialOpen(false);
               }}
               className={`w-full flex items-center justify-between gap-1 px-2 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap tabular-nums ${
                 stepOpen || gridStepOverride !== null
@@ -3098,6 +4774,7 @@ export function Viewport3D({
                 setAlignOpen((v) => !v);
                 setStepOpen(false);
                 setPartsOpen(false);
+                setMaterialOpen(false);
               }}
               className={`w-full flex items-center justify-center gap-1.5 px-2 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
                 alignOpen || snapToGrid || showAxes
@@ -3179,6 +4856,7 @@ export function Viewport3D({
                 setPartsOpen((v) => !v);
                 setAlignOpen(false);
                 setStepOpen(false);
+                setMaterialOpen(false);
                 setTransformOpen(false);
               }}
               className={`w-full flex items-center justify-center gap-1 px-2 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap tabular-nums ${
@@ -3298,7 +4976,7 @@ export function Viewport3D({
                             disabled={isBusy}
                             onClick={() => onDeletePart(name)}
                             className="flex items-center justify-center w-6 h-6 text-[#6B7280] hover:text-[#DC2626] hover:bg-[#FEE2E2] rounded transition-colors shrink-0 disabled:opacity-40"
-                            title={t("删除并同步 Sculta 代码", "Delete & sync Sculta code")}
+                            title={t(`删除并同步 ${engineLabel} 代码`, `Delete & sync ${engineLabel} code`)}
                             aria-label={t(`删除 ${name}`, `Delete ${name}`)}
                           >
                             <QiDeleteTrash size={13} optical />
@@ -3343,20 +5021,39 @@ export function Viewport3D({
 
       {mode === "png" && glbAvailable && (
         <div className="absolute bottom-4 left-4 z-10 flex items-center gap-0.5 p-1 bg-white/90 backdrop-blur-sm border border-[#DCE0E6] rounded-lg overflow-x-auto max-w-[calc(100%-220px)]">
-          {VIEW_LABELS.map((v) => (
-            <button
-              key={v.id}
-              type="button"
-              onClick={() => onRenderViewChange(v.id)}
-              className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                renderView === v.id
-                  ? "bg-[#111827] text-white"
-                  : "text-[#4B5563] hover:text-[#111827] hover:bg-[#F3F4F6]"
-              }`}
-            >
-              {isEn ? v.labelEn : v.label}
-            </button>
-          ))}
+          {VIEW_LABELS.map((v) => {
+            const active = !raytraceToggle?.active && renderView === v.id;
+            return (
+              <button
+                key={v.id}
+                type="button"
+                onClick={() => onRenderViewChange(v.id)}
+                className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                  active
+                    ? "bg-[#111827] text-white"
+                    : "text-[#4B5563] hover:text-[#111827] hover:bg-[#F3F4F6]"
+                }`}
+              >
+                {isEn ? v.labelEn : v.label}
+              </button>
+            );
+          })}
+          {raytraceToggle?.available && (
+            <>
+              <span aria-hidden="true" className="mx-0.5 h-4 w-px bg-[#DCE0E6] shrink-0" />
+              <button
+                type="button"
+                onClick={raytraceToggle.onSelect}
+                className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                  raytraceToggle.active
+                    ? "bg-[#0F766E] text-white"
+                    : "text-[#0F766E] hover:bg-[#F0FDFA]"
+                }`}
+              >
+                {t("光追渲染", "Path Trace")}
+              </button>
+            </>
+          )}
         </div>
       )}
 

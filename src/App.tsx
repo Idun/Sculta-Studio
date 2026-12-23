@@ -1,24 +1,59 @@
 import { useEffect, useRef, useState } from "react";
 import { QiLoader, QiSidebarLeftOpen } from "qingicon-react";
 import { AgentPanel, MODEL_OPTIONS } from "./components/AgentPanel";
+import { BobCodePanel } from "./components/BobCodePanel";
+import { BobExportMenu } from "./components/BobExportMenu";
+import { BobInspectPanel } from "./components/BobInspectPanel";
+import { BobSkillPanel } from "./components/BobSkillPanel";
+import { BobUpdateButton } from "./components/BobUpdateButton";
 import { CodePanel } from "./components/CodePanel";
+import { EngineSwitcher } from "./components/EngineSwitcher";
 import { ExportMenu } from "./components/ExportMenu";
 import { InspectPanel } from "./components/InspectPanel";
+import {
+  computeModelingProgressPercent,
+  normalizeProgressStage,
+} from "./components/ModelingProgressBar";
 import { ScultaUpdateButton } from "./components/ScultaUpdateButton";
 import { SettingsMenu, type SettingsOpenSignal } from "./components/SettingsMenu";
 import { ShortcutsButton } from "./components/ShortcutsModal";
 import { SkillDocsView } from "./components/SkillDocsView";
-import { Viewport3D, type PartTransformPayload } from "./components/Viewport3D";
+import {
+  Viewport3D,
+  type PartTransformPayload,
+  type ViewportActions,
+} from "./components/Viewport3D";
 import {
   evalScript,
   fetchModelQuota,
   fetchSkill,
   fetchState,
   importAssetFile,
+  rollbackAgentCheckpoint,
   runTx,
   streamAgentMessage,
   setUnit as updateSessionUnit,
 } from "./lib/api";
+import {
+  buildTransformScriptSync,
+  invertAffineTransform,
+  isPureAffineTransform,
+} from "./lib/transformSync";
+import {
+  buildBobBlueprintSvgUrl,
+  buildBobGlbUrl,
+  buildBobRenderImageUrl,
+  buildBobViewPngUrl,
+  evalBobScript,
+  fetchBobState,
+  fetchEnginesStatus,
+  importBobFile,
+  renderBobScene,
+  resetBobScene,
+  rollbackBobCheckpoint,
+  streamBobAgentMessage,
+  switchModelingEngine,
+} from "./lib/bobApi";
 import {
   MAX_BACKUP_BYTES,
   createProjectBackup,
@@ -36,14 +71,19 @@ import {
 import type {
   ActiveModelSource,
   ActiveTab,
+  BobSnapshot,
   ChatImage,
   ChatMessage,
   ChatThread,
   CustomApiCard,
   CustomProviderConfig,
+  EnginesStatus,
   ModelQuotaSnapshot,
+  ModelingEngine,
+  ModelingProgressState,
   ProviderPresetId,
   RenderView,
+  ScultaInvariants,
   ScultaUnit,
   SkillInfo,
   StudioSnapshot,
@@ -55,6 +95,7 @@ const THREADS_STORAGE_KEY = "sculta_studio_chat_threads";
 const LEGACY_PROVIDER_PREFS_STORAGE_KEY = "sculta_studio_provider_prefs";
 const API_CARDS_STORAGE_KEY = "sculta_studio_api_cards";
 const CHAT_COLLAPSED_STORAGE_KEY = "sculta_studio_chat_collapsed";
+const ACTIVE_ENGINE_STORAGE_KEY = "sculta_studio_active_engine";
 const MAX_SAVED_THREADS = 30;
 const VALID_PROVIDER_IDS = new Set<string>(PROVIDER_PRESETS.map((p) => p.id));
 
@@ -229,6 +270,26 @@ function makeUniquePartName(base: string, existing: Record<string, unknown>): st
   return `${candidate}${i}`;
 }
 
+interface SceneAffineOp {
+  partNames: string[];
+  transform: PartTransformPayload;
+  inverseTransform: PartTransformPayload;
+  deltaCode?: string;
+}
+
+interface SceneHistoryEntry {
+  code: string;
+  unit: ScultaUnit;
+  strict: boolean;
+  op?: SceneAffineOp;
+}
+
+interface BobHistoryEntry {
+  code: string;
+  strict: boolean;
+  op?: SceneAffineOp;
+}
+
 const NAV_TABS: Array<{ id: ActiveTab; label: string; labelEn: string }> = [
   { id: "chat", label: "AI 建模", labelEn: "AI Modeling" },
   { id: "code", label: "代码编辑", labelEn: "Code" },
@@ -247,8 +308,268 @@ export default function App() {
     }
   });
   const [scultaVersion, setScultaVersion] = useState<string>("");
+  const [activeEngine, setActiveEngine] = useState<ModelingEngine>(() => {
+    try {
+      return window.localStorage.getItem(ACTIVE_ENGINE_STORAGE_KEY) === "bob" ? "bob" : "sculta";
+    } catch {
+      return "sculta";
+    }
+  });
+  const [enginesStatus, setEnginesStatus] = useState<EnginesStatus | null>(null);
+  const [switchingEngine, setSwitchingEngine] = useState(false);
+  const [bobSnapshot, setBobSnapshot] = useState<BobSnapshot | null>(null);
+  const [bobCodeDraft, setBobCodeDraft] = useState("");
+  const [bobVersion, setBobVersion] = useState("");
+  const [bobEvalBusy, setBobEvalBusy] = useState(false);
+  const [bobRenderBusy, setBobRenderBusy] = useState(false);
+  const [bobHistory, setBobHistory] = useState<BobHistoryEntry[]>([]);
+  const [bobRedoHistory, setBobRedoHistory] = useState<BobHistoryEntry[]>([]);
+  const bobFileInputRef = useRef<HTMLInputElement | null>(null);
+  const bobSnapshotRef = useRef<BobSnapshot | null>(null);
+  const latestBobCodeRef = useRef("");
+  const bobHistoryRef = useRef<BobHistoryEntry[]>([]);
+  const bobRedoHistoryRef = useRef<BobHistoryEntry[]>([]);
+  const bobQueueRef = useRef<Promise<unknown>>(Promise.resolve());
+  const bobNonAffineInFlightRef = useRef(0);
   const [viewportMode, setViewportMode] = useState<ViewportMode>("3d");
   const [renderView, setRenderView] = useState<RenderView>("quad");
+  const [bobPngSource, setBobPngSource] = useState<"views" | "raytrace">("views");
+
+  const setBobUndoStack = (
+    updater: BobHistoryEntry[] | ((prev: BobHistoryEntry[]) => BobHistoryEntry[])
+  ) => {
+    const next = typeof updater === "function" ? updater(bobHistoryRef.current) : updater;
+    bobHistoryRef.current = next;
+    setBobHistory(next);
+  };
+
+  const setBobRedoStack = (
+    updater: BobHistoryEntry[] | ((prev: BobHistoryEntry[]) => BobHistoryEntry[])
+  ) => {
+    const next = typeof updater === "function" ? updater(bobRedoHistoryRef.current) : updater;
+    bobRedoHistoryRef.current = next;
+    setBobRedoHistory(next);
+  };
+
+  const applyBobSnapshot = (
+    next: BobSnapshot,
+    options?: { preserveCodeDraft?: boolean }
+  ) => {
+    bobSnapshotRef.current = next;
+    setBobSnapshot(next);
+    if (!options?.preserveCodeDraft) {
+      latestBobCodeRef.current = next.code;
+      setBobCodeDraft(next.code);
+    }
+    if (next.bobVersion) {
+      setBobVersion(next.bobVersion);
+    }
+    const partMap = next.observation?.parts || {};
+    setSelectedPart((curr) => (curr && partMap[curr] ? curr : null));
+  };
+
+  const enqueueBobMutation = <T,>(task: () => Promise<T>): Promise<T> => {
+    const next = bobQueueRef.current.then(task, task);
+    bobQueueRef.current = next.catch(() => undefined);
+    return next;
+  };
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(ACTIVE_ENGINE_STORAGE_KEY, activeEngine);
+    } catch {
+      // Ignore storage errors
+    }
+  }, [activeEngine]);
+
+  useEffect(() => {
+    fetchEnginesStatus()
+      .then((status) => {
+        setEnginesStatus(status);
+        if (status.bob.version) setBobVersion(status.bob.version);
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (activeEngine === "bob") {
+      fetchBobState()
+        .then((snap) => {
+          applyBobSnapshot(snap);
+        })
+        .catch(() => {});
+    }
+  }, [activeEngine]);
+
+  const handleSwitchEngine = async (nextEngine: ModelingEngine) => {
+    if (nextEngine === activeEngine || switchingEngine || chatLoading) return;
+    setSwitchingEngine(true);
+    try {
+      const status = await switchModelingEngine(nextEngine);
+      setEnginesStatus(status);
+      setActiveEngine(nextEngine);
+      setSelectedPart(null);
+      setViewportMode("3d");
+      if (nextEngine === "bob") {
+        const snap = await fetchBobState();
+        applyBobSnapshot(snap);
+        showViewportNotice(
+          t("已切换至 Bob 引擎（Sculta 已休眠释放资源）。", "Switched to Bob (Sculta is now sleeping)."),
+          3500
+        );
+      } else {
+        const snap = await fetchState();
+        applySnapshot(snap);
+        showViewportNotice(
+          t("已切换至 Sculta 引擎（Bob 已休眠释放资源）。", "Switched to Sculta (Bob is now sleeping)."),
+          3500
+        );
+      }
+    } catch (err) {
+      showViewportNotice(
+        err instanceof Error ? err.message : t("切换引擎失败", "Failed to switch engine"),
+        4500
+      );
+    } finally {
+      setSwitchingEngine(false);
+    }
+  };
+
+  const handleRunBobCode = async (overrideCode?: string) => {
+    const code = overrideCode ?? latestBobCodeRef.current ?? bobCodeDraft;
+    if (!code.trim() || bobEvalBusy) return;
+    const prevEntry: BobHistoryEntry | null = bobSnapshotRef.current
+      ? { code: bobSnapshotRef.current.code, strict: strictMode }
+      : null;
+    setBobEvalBusy(true);
+    bobNonAffineInFlightRef.current += 1;
+    try {
+      const next = await enqueueBobMutation(() =>
+        evalBobScript({ code, strict: strictMode })
+      );
+      if (prevEntry && prevEntry.code !== next.code && next.observation.ok) {
+        setBobUndoStack((prev) => [...prev.slice(-39), prevEntry]);
+        setBobRedoStack([]);
+      }
+      applyBobSnapshot(next, { preserveCodeDraft: !next.observation.ok });
+      fetchEnginesStatus().then(setEnginesStatus).catch(() => {});
+    } catch (err) {
+      showViewportNotice(
+        err instanceof Error ? err.message : t("Bob 执行失败", "Bob eval failed"),
+        4500
+      );
+    } finally {
+      bobNonAffineInFlightRef.current = Math.max(0, bobNonAffineInFlightRef.current - 1);
+      setBobEvalBusy(false);
+    }
+  };
+
+  const handleRenderBob = async (quality: "preview" | "high") => {
+    if (bobRenderBusy || bobEvalBusy) return;
+    setBobRenderBusy(true);
+    try {
+      const res = await renderBobScene({ quality });
+      applyBobSnapshot(res.snapshot, {
+        preserveCodeDraft: latestBobCodeRef.current !== res.snapshot.code,
+      });
+      setBobPngSource("raytrace");
+      setViewportMode("png");
+      showViewportNotice(
+        t(
+          `Bob ${quality === "high" ? "高清" : "快速"}路径追踪渲染完成（${res.elapsedMs}ms）。`,
+          `Bob ${quality} raytrace finished (${res.elapsedMs}ms).`
+        ),
+        4000
+      );
+    } catch (err) {
+      showViewportNotice(
+        err instanceof Error ? err.message : t("Bob 渲染失败", "Bob render failed"),
+        4500
+      );
+    } finally {
+      setBobRenderBusy(false);
+    }
+  };
+
+  const handleBobImportFile = async (file: File) => {
+    const ext = file.name.split(".").pop()?.toLowerCase() || "";
+    const prevEntry: BobHistoryEntry | null = bobSnapshotRef.current
+      ? { code: bobSnapshotRef.current.code, strict: strictMode }
+      : null;
+    bobNonAffineInFlightRef.current += 1;
+    try {
+      if (ext === "pipe") {
+        const text = await file.text();
+        const res = await enqueueBobMutation(() =>
+          importBobFile({ filename: file.name, contentText: text })
+        );
+        if (prevEntry && prevEntry.code !== res.snapshot.code) {
+          setBobUndoStack((prev) => [...prev.slice(-39), prevEntry]);
+          setBobRedoStack([]);
+        }
+        applyBobSnapshot(res.snapshot);
+        setViewportMode("3d");
+        showViewportNotice(t(`已导入 Bob 脚本 ${res.filename}`, `Imported ${res.filename}`), 3500);
+      } else {
+        const buffer = await file.arrayBuffer();
+        const bytes = new Uint8Array(buffer);
+        let binary = "";
+        for (let i = 0; i < bytes.length; i += 1) binary += String.fromCharCode(bytes[i]);
+        const res = await enqueueBobMutation(() =>
+          importBobFile({ filename: file.name, contentBase64: btoa(binary) })
+        );
+        applyBobSnapshot(res.snapshot);
+        if (res.snippet) {
+          const nextDraft = latestBobCodeRef.current.trim()
+            ? `${latestBobCodeRef.current.trim()}\n${res.snippet}`
+            : res.snippet;
+          latestBobCodeRef.current = nextDraft;
+          setBobCodeDraft(nextDraft);
+        }
+        showViewportNotice(t(`已导入资产 ${res.filename}`, `Imported asset ${res.filename}`), 4000);
+      }
+      fetchEnginesStatus().then(setEnginesStatus).catch(() => {});
+    } catch (err) {
+      showViewportNotice(
+        err instanceof Error ? err.message : t("Bob 文件导入失败", "Bob import failed"),
+        4500
+      );
+    } finally {
+      bobNonAffineInFlightRef.current = Math.max(0, bobNonAffineInFlightRef.current - 1);
+    }
+  };
+
+  const bobViewportParts: Record<string, ScultaInvariants> = (() => {
+    const map: Record<string, ScultaInvariants> = {};
+    const src = bobSnapshot?.observation?.parts || {};
+    for (const [name, p] of Object.entries(src)) {
+      const bmin = p.bbox_min || [0, 0, 0];
+      const bmax = p.bbox_max || [0, 0, 0];
+      map[name] = {
+        verts: 0,
+        edges: 0,
+        faces: p.faces || 0,
+        tris: p.faces || 0,
+        watertight: Boolean(p.watertight),
+        non_manifold_edges: p.non_manifold_edges ?? 0,
+        boundary_edges: p.boundary_edges ?? 0,
+        euler: 0,
+        genus: p.genus ?? 0,
+        consistent_winding: true,
+        degenerate_faces: 0,
+        nan_verts: 0,
+        components: p.components ?? 1,
+        signed_volume: p.volume ?? 0,
+        volume: p.volume ?? 0,
+        surface_area: 0,
+        bbox_min: bmin,
+        bbox_max: bmax,
+        size: [bmax[0] - bmin[0], bmax[1] - bmin[1], bmax[2] - bmin[2]],
+        tags: {},
+      };
+    }
+    return map;
+  })();
 
   useEffect(() => {
     try {
@@ -372,15 +693,52 @@ export default function App() {
   const [selectedPart, setSelectedPart] = useState<string | null>(null);
   const [focusComposerTick, setFocusComposerTick] = useState(0);
   const [viewportNotice, setViewportNotice] = useState<string | null>(null);
-  const [sceneHistory, setSceneHistory] = useState<Array<{ code: string; unit: ScultaUnit; strict: boolean }>>([]);
-  const [sceneRedoHistory, setSceneRedoHistory] = useState<Array<{ code: string; unit: ScultaUnit; strict: boolean }>>([]);
+  const [sceneHistory, setSceneHistory] = useState<SceneHistoryEntry[]>([]);
+  const [sceneRedoHistory, setSceneRedoHistory] = useState<SceneHistoryEntry[]>([]);
+  const sceneHistoryRef = useRef<SceneHistoryEntry[]>([]);
+  const sceneRedoHistoryRef = useRef<SceneHistoryEntry[]>([]);
+  const snapshotRef = useRef<StudioSnapshot | null>(null);
+  const latestScultaCodeRef = useRef("");
+  const latestScultaUnitRef = useRef<ScultaUnit>("mm");
+  const activeTabRef = useRef<ActiveTab>(activeTab);
+  const viewportActionsRef = useRef<ViewportActions | null>(null);
+  const scultaQueueRef = useRef<Promise<unknown>>(Promise.resolve());
+  const scultaNonAffineInFlightRef = useRef(0);
   const [streamingStatus, setStreamingStatus] = useState<string | null>(null);
+  const [modelingProgress, setModelingProgress] = useState<ModelingProgressState | null>(null);
   const [liveToolTrace, setLiveToolTrace] = useState<ToolTraceEntry[]>([]);
   const [streamingNewParts, setStreamingNewParts] = useState<string[]>([]);
   const [modelQuota, setModelQuota] = useState<ModelQuotaSnapshot | null>(null);
   const [loadingQuota, setLoadingQuota] = useState(false);
   const noticeTimerRef = useRef<number | null>(null);
+  const progressClearTimerRef = useRef<number | null>(null);
   const agentAbortRef = useRef<AbortController | null>(null);
+
+  const setSceneUndoStack = (
+    updater: SceneHistoryEntry[] | ((prev: SceneHistoryEntry[]) => SceneHistoryEntry[])
+  ) => {
+    const next = typeof updater === "function" ? updater(sceneHistoryRef.current) : updater;
+    sceneHistoryRef.current = next;
+    setSceneHistory(next);
+  };
+
+  const setSceneRedoStack = (
+    updater: SceneHistoryEntry[] | ((prev: SceneHistoryEntry[]) => SceneHistoryEntry[])
+  ) => {
+    const next = typeof updater === "function" ? updater(sceneRedoHistoryRef.current) : updater;
+    sceneRedoHistoryRef.current = next;
+    setSceneRedoHistory(next);
+  };
+
+  const enqueueScultaMutation = <T,>(task: () => Promise<T>): Promise<T> => {
+    const next = scultaQueueRef.current.then(task, task);
+    scultaQueueRef.current = next.catch(() => undefined);
+    return next;
+  };
+
+  useEffect(() => {
+    activeTabRef.current = activeTab;
+  }, [activeTab]);
 
   const refreshModelQuota = async () => {
     setLoadingQuota(true);
@@ -441,9 +799,17 @@ export default function App() {
     });
   };
 
-  const applySnapshot = (next: StudioSnapshot) => {
+  const applySnapshot = (
+    next: StudioSnapshot,
+    options?: { preserveCodeDraft?: boolean }
+  ) => {
+    snapshotRef.current = next;
     setSnapshot(next);
-    setCodeDraft(next.code);
+    if (!options?.preserveCodeDraft) {
+      latestScultaCodeRef.current = next.code;
+      setCodeDraft(next.code);
+    }
+    latestScultaUnitRef.current = (next.unit || "mm") as ScultaUnit;
     if (next.scultaVersion) {
       setScultaVersion(next.scultaVersion);
     }
@@ -495,6 +861,25 @@ export default function App() {
       .finally(() => setSkillLoading(false));
   }, [activeTab, skillInfo]);
 
+  // Silently hydrate full lint & CAD features omitted from compact transform/undo responses when user opens Inspect tab
+  useEffect(() => {
+    if (
+      activeTab === "inspect" &&
+      activeEngine === "sculta" &&
+      snapshot?.glbAvailable &&
+      !snapshot?.lint
+    ) {
+      void fetchState()
+        .then((full) => {
+          if (snapshotRef.current && full.revision < snapshotRef.current.revision) return;
+          applySnapshot(full, {
+            preserveCodeDraft: latestScultaCodeRef.current !== full.code,
+          });
+        })
+        .catch(() => {});
+    }
+  }, [activeTab, activeEngine, snapshot?.revision, snapshot?.glbAvailable, snapshot?.lint]);
+
   const handleRefreshState = async () => {
     setEvalBusy(true);
     try {
@@ -509,31 +894,35 @@ export default function App() {
   };
 
   const handleRunCode = async (overrideCode?: string, overrideStrict?: boolean) => {
-    const targetCode = overrideCode ?? codeDraft;
+    const targetCode = overrideCode ?? latestScultaCodeRef.current ?? codeDraft;
     const targetStrict = overrideStrict ?? strictMode;
     if (!targetCode.trim() || evalBusy) return;
     setEvalBusy(true);
     setCodeError(null);
     setImportNotice(null);
+    scultaNonAffineInFlightRef.current += 1;
     try {
-      const prevSnap = snapshot
+      const prevSnap: SceneHistoryEntry | null = snapshotRef.current
         ? {
-            code: snapshot.code,
-            unit: (snapshot.unit || "mm") as ScultaUnit,
+            code: snapshotRef.current.code,
+            unit: (snapshotRef.current.unit || "mm") as ScultaUnit,
             strict: strictMode,
           }
         : null;
       const unitMatch = targetCode.match(/units\(\s*["'](m|cm|mm|um|in|ft)["']\s*\)/);
-      const targetUnit = (unitMatch?.[1] as ScultaUnit | undefined) || snapshot?.unit || "mm";
-      const next = await evalScript({
-        code: targetCode,
-        strict: targetStrict,
-        unit: targetUnit,
-        replace: true,
-      });
+      const targetUnit =
+        (unitMatch?.[1] as ScultaUnit | undefined) || snapshotRef.current?.unit || "mm";
+      const next = await enqueueScultaMutation(() =>
+        evalScript({
+          code: targetCode,
+          strict: targetStrict,
+          unit: targetUnit,
+          replace: true,
+        })
+      );
       if (prevSnap && prevSnap.code !== next.code) {
-        setSceneHistory((prev) => [...prev.slice(-39), prevSnap]);
-        setSceneRedoHistory([]);
+        setSceneUndoStack((prev) => [...prev.slice(-39), prevSnap]);
+        setSceneRedoStack([]);
       }
       applySnapshot(next);
       if (next.permissiveWarning) {
@@ -544,17 +933,19 @@ export default function App() {
       setCodeError(err instanceof Error ? err.message : t("脚本执行失败", "Script execution failed"));
       return null;
     } finally {
+      scultaNonAffineInFlightRef.current = Math.max(0, scultaNonAffineInFlightRef.current - 1);
       setEvalBusy(false);
     }
   };
 
   const handleImportCode = (content: string) => {
+    latestScultaCodeRef.current = content;
     setCodeDraft(content);
     void handleRunCode(content);
   };
 
   const handleRepairMesh = () => {
-    const trimmed = codeDraft.trim();
+    const trimmed = (latestScultaCodeRef.current || codeDraft).trim();
     if (!trimmed || evalBusy) return;
     const partNames = Object.keys(snapshot?.observation?.parts || {});
     const targetPart =
@@ -568,6 +959,7 @@ export default function App() {
       : loadLineRe.test(trimmed) && !trimmed.includes(`${targetPart} = ${targetPart}`)
         ? `${trimmed.replace(loadLineRe, "$1 | remesh(voxel_size=0.0)")}\n`
         : `${trimmed}\n${targetPart} = ${targetPart} | remesh(voxel_size=0.0)\n`;
+    latestScultaCodeRef.current = repaired;
     setCodeDraft(repaired);
     void handleRunCode(repaired, false).then((next) => {
       if (next?.observation?.ok) {
@@ -581,6 +973,7 @@ export default function App() {
     setEvalBusy(true);
     setCodeError(null);
     setImportNotice(null);
+    scultaNonAffineInFlightRef.current += 1;
     try {
       const arrayBuf = await file.arrayBuffer();
       const bytes = new Uint8Array(arrayBuf);
@@ -590,12 +983,14 @@ export default function App() {
         binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
       }
       const base64 = window.btoa(binary);
-      const next = await importAssetFile({
-        filename: file.name,
-        base64,
-        unit: snapshot?.unit || "mm",
-        replace: true,
-      });
+      const next = await enqueueScultaMutation(() =>
+        importAssetFile({
+          filename: file.name,
+          base64,
+          unit: snapshotRef.current?.unit || "mm",
+          replace: true,
+        })
+      );
       applySnapshot(next);
       if (next.strictFallback) {
         setStrictMode(false);
@@ -619,7 +1014,68 @@ export default function App() {
     } catch (err) {
       setCodeError(err instanceof Error ? err.message : t("导入三维模型失败", "Failed to import 3D asset"));
     } finally {
+      scultaNonAffineInFlightRef.current = Math.max(0, scultaNonAffineInFlightRef.current - 1);
       setEvalBusy(false);
+    }
+  };
+
+  const applyBobNonAffineMutation = async (
+    nextCode: string,
+    options: {
+      notice: string;
+      selectAfter?: string | null;
+      deltaCode?: string;
+    }
+  ): Promise<boolean> => {
+    const baseCode = latestBobCodeRef.current;
+    const prevEntry: BobHistoryEntry = {
+      code: baseCode,
+      strict: strictMode,
+      ...(options.deltaCode
+        ? {
+            op: {
+              partNames: [],
+              transform: {},
+              inverseTransform: {},
+              deltaCode: options.deltaCode,
+            },
+          }
+        : {}),
+    };
+
+    setBobUndoStack((prev) => [...prev.slice(-39), prevEntry]);
+    setBobRedoStack([]);
+    latestBobCodeRef.current = nextCode;
+    setBobCodeDraft(nextCode);
+    if (options.selectAfter !== undefined) {
+      setSelectedPart(options.selectAfter);
+    }
+    showViewportNotice(options.notice);
+
+    bobNonAffineInFlightRef.current += 1;
+    try {
+      const next = await enqueueBobMutation(() =>
+        evalBobScript({ code: nextCode, strict: prevEntry.strict })
+      );
+      if (!next.observation.ok && prevEntry.strict) {
+        throw new Error(next.observation.error || t("Bob 操作未通过校验", "Bob check failed"));
+      }
+      applyBobSnapshot(next, {
+        preserveCodeDraft: latestBobCodeRef.current !== next.code,
+      });
+      fetchEnginesStatus().then(setEnginesStatus).catch(() => {});
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : t("操作失败", "Action failed");
+      if (latestBobCodeRef.current === nextCode) {
+        setBobUndoStack((prev) => prev.slice(0, -1));
+        latestBobCodeRef.current = prevEntry.code;
+        setBobCodeDraft(prevEntry.code);
+      }
+      showViewportNotice(t(`操作失败：${msg.slice(0, 60)}`, `Failed: ${msg.slice(0, 60)}`), 5500);
+      return false;
+    } finally {
+      bobNonAffineInFlightRef.current = Math.max(0, bobNonAffineInFlightRef.current - 1);
     }
   };
 
@@ -628,52 +1084,77 @@ export default function App() {
     options: {
       notice: string;
       selectAfter?: string | null;
+      deltaCode?: string;
     }
-  ) => {
-    if (evalBusy) return;
-    const prevSnapshot = {
-      code: snapshot?.code ?? codeDraft,
-      unit: (snapshot?.unit || "mm") as ScultaUnit,
-      strict: strictMode,
+  ): Promise<boolean> => {
+    const baseCode = latestScultaCodeRef.current;
+    const prevUnit = latestScultaUnitRef.current;
+    const prevStrict = strictMode;
+    const prevSnapshot: SceneHistoryEntry = {
+      code: baseCode,
+      unit: prevUnit,
+      strict: prevStrict,
     };
-    setEvalBusy(true);
+
+    setSceneUndoStack((prev) => [...prev.slice(-39), prevSnapshot]);
+    setSceneRedoStack([]);
+    latestScultaCodeRef.current = nextCode;
+    setCodeDraft(nextCode);
     setCodeError(null);
+    if (options.selectAfter !== undefined) {
+      setSelectedPart(options.selectAfter);
+    }
+    showViewportNotice(options.notice);
+
+    scultaNonAffineInFlightRef.current += 1;
     try {
-      const next = await evalScript({
-        code: nextCode,
-        strict: strictMode,
-        unit: prevSnapshot.unit,
-        replace: true,
+      const next = await enqueueScultaMutation(() =>
+        evalScript({
+          code: nextCode,
+          baseCode,
+          deltaCode: options.deltaCode,
+          strict: prevStrict,
+          unit: prevUnit,
+          replace: false,
+          compact: true,
+        })
+      );
+      applySnapshot(next, {
+        preserveCodeDraft: latestScultaCodeRef.current !== next.code,
       });
-      setSceneHistory((prev) => [...prev.slice(-39), prevSnapshot]);
-      setSceneRedoHistory([]);
-      applySnapshot(next);
-      if (options.selectAfter !== undefined) {
-        setSelectedPart(options.selectAfter);
-      }
       if (next.permissiveWarning) {
         setImportNotice(next.permissiveWarning);
       }
-      showViewportNotice(options.notice);
       return true;
     } catch (err) {
       const msg = err instanceof Error ? err.message : t("操作失败", "Action failed");
       setCodeError(msg);
+      if (latestScultaCodeRef.current === nextCode) {
+        setSceneUndoStack((prev) => prev.slice(0, -1));
+        latestScultaCodeRef.current = prevSnapshot.code;
+        setCodeDraft(prevSnapshot.code);
+      }
       showViewportNotice(t(`操作失败：${msg.slice(0, 60)}`, `Failed: ${msg.slice(0, 60)}`), 6000);
       return false;
     } finally {
-      setEvalBusy(false);
+      scultaNonAffineInFlightRef.current = Math.max(0, scultaNonAffineInFlightRef.current - 1);
     }
   };
 
   const handleDeletePart = (partName: string) => {
-    const base = (snapshot?.code || codeDraft).trim();
+    const base = (
+      activeEngine === "bob" ? latestBobCodeRef.current : latestScultaCodeRef.current
+    ).trim();
     if (!base) return;
-    const nextCode = `${base}\ndel("${partName}")\n`;
-    void applyPartCodeMutation(nextCode, {
-      notice: t(`已删除 @${partName}（代码已同步）`, `Deleted @${partName} (code synced)`),
-      selectAfter: selectedPart === partName ? null : undefined,
-    });
+    const delta = `del("${partName}")`;
+    const nextCode = `${base}\n${delta}\n`;
+    const notice = t(`已删除 @${partName}（代码已同步）`, `Deleted @${partName} (code synced)`);
+    const selectAfter = selectedPart === partName ? null : undefined;
+    if (activeEngine === "bob") {
+      void applyBobNonAffineMutation(nextCode, { notice, selectAfter, deltaCode: delta });
+      return;
+    }
+    void applyPartCodeMutation(nextCode, { notice, selectAfter, deltaCode: delta });
   };
 
   const handleDeleteParts = (partNames: string[]) => {
@@ -683,120 +1164,111 @@ export default function App() {
       handleDeletePart(unique[0]);
       return;
     }
-    const base = (snapshot?.code || codeDraft).trim();
+    const base = (
+      activeEngine === "bob" ? latestBobCodeRef.current : latestScultaCodeRef.current
+    ).trim();
     if (!base) return;
     const delLines = unique.map((name) => `del("${name}")`).join("\n");
     const nextCode = `${base}\n${delLines}\n`;
-    void applyPartCodeMutation(nextCode, {
-      notice: t(
-        `已批量删除 ${unique.length} 个零件（代码已同步）`,
-        `Deleted ${unique.length} parts (code synced)`,
-      ),
-      selectAfter: selectedPart && unique.includes(selectedPart) ? null : undefined,
-    });
+    const notice = t(
+      `已批量删除 ${unique.length} 个零件（代码已同步）`,
+      `Deleted ${unique.length} parts (code synced)`,
+    );
+    const selectAfter = selectedPart && unique.includes(selectedPart) ? null : undefined;
+    if (activeEngine === "bob") {
+      void applyBobNonAffineMutation(nextCode, { notice, selectAfter, deltaCode: delLines });
+      return;
+    }
+    void applyPartCodeMutation(nextCode, { notice, selectAfter, deltaCode: delLines });
   };
 
   const handleDuplicatePart = (partName: string, offsetX: number) => {
-    const base = (snapshot?.code || codeDraft).trim();
+    const base = (
+      activeEngine === "bob" ? latestBobCodeRef.current : latestScultaCodeRef.current
+    ).trim();
     if (!base) return;
-    const partsMap = snapshot?.observation?.parts || {};
+    const partsMap =
+      activeEngine === "bob"
+        ? bobSnapshotRef.current?.observation?.parts || {}
+        : snapshotRef.current?.observation?.parts || {};
     const copyName = makeUniquePartName(partName, partsMap);
-    const nextCode = `${base}\n${copyName} = ${partName} | move(${formatScultaNum(offsetX)}, 0, 0)\n`;
-    void applyPartCodeMutation(nextCode, {
-      notice: t(`已复制为 @${copyName}（代码已同步）`, `Duplicated as @${copyName} (code synced)`),
-      selectAfter: copyName,
-    });
+    const delta = `${copyName} = ${partName} | move(${formatScultaNum(offsetX)}, 0, 0)`;
+    const nextCode = `${base}\n${delta}\n`;
+    const notice = t(`已复制为 @${copyName}（代码已同步）`, `Duplicated as @${copyName} (code synced)`);
+    if (activeEngine === "bob") {
+      void applyBobNonAffineMutation(nextCode, { notice, selectAfter: copyName, deltaCode: delta });
+      return;
+    }
+    void applyPartCodeMutation(nextCode, { notice, selectAfter: copyName, deltaCode: delta });
   };
 
   const handleRenamePart = (oldName: string, newName: string) => {
-    const base = (snapshot?.code || codeDraft).trim();
+    const base = (
+      activeEngine === "bob" ? latestBobCodeRef.current : latestScultaCodeRef.current
+    ).trim();
     if (!base) return;
-    const nextCode = `${base}\n${newName} = ${oldName}\ndel("${oldName}")\n`;
-    void applyPartCodeMutation(nextCode, {
-      notice: t(`已重命名为 @${newName}（代码已同步）`, `Renamed to @${newName} (code synced)`),
-      selectAfter: newName,
-    });
-  };
-
-  const buildTransformPipeLines = (partNames: string[], transform: PartTransformPayload): string[] => {
-    const ops: string[] = [];
-    const pivot = transform.pivotCenter;
-    const hasNonZeroPivot =
-      pivot &&
-      (Math.abs(pivot[0]) > 1e-4 || Math.abs(pivot[1]) > 1e-4 || Math.abs(pivot[2]) > 1e-4);
-
-    if (transform.move) {
-      const [x, y, z] = transform.move;
-      if (Math.abs(x) > 1e-5 || Math.abs(y) > 1e-5 || Math.abs(z) > 1e-5) {
-        ops.push(`move(${formatScultaNum(x)}, ${formatScultaNum(y)}, ${formatScultaNum(z)})`);
-      }
+    const delta = `${newName} = ${oldName}\ndel("${oldName}")`;
+    const nextCode = `${base}\n${delta}\n`;
+    const notice = t(`已重命名为 @${newName}（代码已同步）`, `Renamed to @${newName} (code synced)`);
+    if (activeEngine === "bob") {
+      void applyBobNonAffineMutation(nextCode, { notice, selectAfter: newName, deltaCode: delta });
+      return;
     }
-    if (transform.rot) {
-      const [rx, ry, rz] = transform.rot;
-      if (Math.abs(rx) > 1e-4 || Math.abs(ry) > 1e-4 || Math.abs(rz) > 1e-4) {
-        if (hasNonZeroPivot && pivot) {
-          ops.push(`move(${formatScultaNum(-pivot[0])}, ${formatScultaNum(-pivot[1])}, ${formatScultaNum(-pivot[2])})`);
-          ops.push(`rot(${formatScultaNum(rx)}, ${formatScultaNum(ry)}, ${formatScultaNum(rz)})`);
-          ops.push(`move(${formatScultaNum(pivot[0])}, ${formatScultaNum(pivot[1])}, ${formatScultaNum(pivot[2])})`);
-        } else {
-          ops.push(`rot(${formatScultaNum(rx)}, ${formatScultaNum(ry)}, ${formatScultaNum(rz)})`);
-        }
-      }
-    }
-    if (transform.scale) {
-      const [sx, sy, sz] = transform.scale;
-      if (Math.abs(sx - 1) > 1e-4 || Math.abs(sy - 1) > 1e-4 || Math.abs(sz - 1) > 1e-4) {
-        if (hasNonZeroPivot && pivot) {
-          ops.push(`move(${formatScultaNum(-pivot[0])}, ${formatScultaNum(-pivot[1])}, ${formatScultaNum(-pivot[2])})`);
-          ops.push(`scale(${formatScultaNum(sx)}, ${formatScultaNum(sy)}, ${formatScultaNum(sz)})`);
-          ops.push(`move(${formatScultaNum(pivot[0])}, ${formatScultaNum(pivot[1])}, ${formatScultaNum(pivot[2])})`);
-        } else {
-          ops.push(`scale(${formatScultaNum(sx)}, ${formatScultaNum(sy)}, ${formatScultaNum(sz)})`);
-        }
-      }
-    }
-    if (transform.alignZ0) {
-      ops.push("align_z0(0)");
-    }
-    if (transform.centerXY) {
-      ops.push("align(x, center, 0)", "align(y, center, 0)");
-    }
-    if (ops.length === 0) return [];
-    return partNames.map((name) => `${name} = ${name} | ${ops.join(" | ")}`);
+    void applyPartCodeMutation(nextCode, { notice, selectAfter: newName, deltaCode: delta });
   };
 
   const handlePreviewTransformCode = (
     partNames: string[] | null,
     transform: PartTransformPayload | null
   ) => {
-    const base = (snapshot?.code || "").trim();
+    if (activeTabRef.current !== "code") return;
+    if (activeEngine === "bob") {
+      const base = latestBobCodeRef.current;
+      if (!partNames || !transform || partNames.length === 0) {
+        setBobCodeDraft(base);
+        return;
+      }
+      const syncRes = buildTransformScriptSync(base, partNames, transform);
+      setBobCodeDraft(syncRes ? syncRes.nextCode : base);
+      return;
+    }
+    const base = latestScultaCodeRef.current;
     if (!partNames || !transform || partNames.length === 0) {
-      if (snapshot?.code !== undefined) {
-        setCodeDraft(snapshot.code);
-      }
+      setCodeDraft(base);
       return;
     }
-    const lines = buildTransformPipeLines(partNames, transform);
-    if (lines.length === 0) {
-      if (snapshot?.code !== undefined) {
-        setCodeDraft(snapshot.code);
-      }
-      return;
-    }
-    setCodeDraft(base ? `${base}\n${lines.join("\n")}\n` : `${lines.join("\n")}\n`);
+    const syncRes = buildTransformScriptSync(base, partNames, transform);
+    setCodeDraft(syncRes ? syncRes.nextCode : base);
   };
 
-  const handleTransformParts = async (
+  const handleBobTransformParts = async (
     partNames: string[],
     transform: PartTransformPayload
   ): Promise<boolean> => {
     const unique = Array.from(new Set(partNames.filter(Boolean)));
     if (unique.length === 0) return false;
-    const base = (snapshot?.code || codeDraft).trim();
-    if (!base) return false;
-    const lines = buildTransformPipeLines(unique, transform);
-    if (lines.length === 0) return false;
-    const nextCode = `${base}\n${lines.join("\n")}\n`;
+    const baseCode = latestBobCodeRef.current;
+    if (!baseCode.trim()) return false;
+    const syncRes = buildTransformScriptSync(baseCode, unique, transform);
+    if (!syncRes) return false;
+
+    const pureAffine = isPureAffineTransform(transform);
+    const invTransform = pureAffine ? invertAffineTransform(transform) : null;
+    const prevEntry: BobHistoryEntry = {
+      code: baseCode,
+      strict: strictMode,
+      ...(pureAffine && invTransform
+        ? {
+            op: {
+              partNames: unique,
+              transform,
+              inverseTransform: invTransform,
+              deltaCode: syncRes.deltaCode,
+            },
+          }
+        : {}),
+    };
+
     const notice =
       unique.length === 1
         ? t(`已更新 @${unique[0]} 变换（代码已同步）`, `Updated @${unique[0]} transform (code synced)`)
@@ -804,100 +1276,385 @@ export default function App() {
             `已更新 ${unique.length} 个零件变换（代码已同步）`,
             `Updated transforms for ${unique.length} parts (code synced)`,
           );
-    const ok = await applyPartCodeMutation(nextCode, { notice });
-    return Boolean(ok);
+
+    setBobUndoStack((prev) => [...prev.slice(-39), prevEntry]);
+    setBobRedoStack([]);
+    latestBobCodeRef.current = syncRes.nextCode;
+    setBobCodeDraft(syncRes.nextCode);
+    showViewportNotice(notice);
+
+    if (!pureAffine) {
+      bobNonAffineInFlightRef.current += 1;
+    }
+    try {
+      const hadPendingNonAffine = bobNonAffineInFlightRef.current > 0;
+      const next = await enqueueBobMutation(() =>
+        evalBobScript({ code: syncRes.nextCode, strict: prevEntry.strict })
+      );
+      if (!next.observation.ok && prevEntry.strict) {
+        throw new Error(next.observation.error || t("Bob 变换未通过校验", "Bob transform failed"));
+      }
+      if (pureAffine && !hadPendingNonAffine) {
+        viewportActionsRef.current?.skipGlbReloadForRevision(next.revision);
+      }
+      applyBobSnapshot(next, {
+        preserveCodeDraft: latestBobCodeRef.current !== next.code,
+      });
+      fetchEnginesStatus().then(setEnginesStatus).catch(() => {});
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : t("操作失败", "Action failed");
+      if (latestBobCodeRef.current === syncRes.nextCode) {
+        setBobUndoStack((prev) => prev.slice(0, -1));
+        latestBobCodeRef.current = prevEntry.code;
+        setBobCodeDraft(prevEntry.code);
+      }
+      showViewportNotice(t(`操作失败：${msg.slice(0, 60)}`, `Failed: ${msg.slice(0, 60)}`), 5500);
+      return false;
+    } finally {
+      if (!pureAffine) {
+        bobNonAffineInFlightRef.current = Math.max(0, bobNonAffineInFlightRef.current - 1);
+      }
+    }
+  };
+
+  const handleTransformParts = async (
+    partNames: string[],
+    transform: PartTransformPayload
+  ): Promise<boolean> => {
+    if (activeEngine === "bob") {
+      return handleBobTransformParts(partNames, transform);
+    }
+    const unique = Array.from(new Set(partNames.filter(Boolean)));
+    if (unique.length === 0) return false;
+    const baseCode = latestScultaCodeRef.current;
+    if (!baseCode.trim()) return false;
+    const syncRes = buildTransformScriptSync(baseCode, unique, transform);
+    if (!syncRes) return false;
+
+    const pureAffine = isPureAffineTransform(transform);
+    const invTransform = pureAffine ? invertAffineTransform(transform) : null;
+    const prevUnit = latestScultaUnitRef.current;
+    const prevStrict = strictMode;
+    const prevEntry: SceneHistoryEntry = {
+      code: baseCode,
+      unit: prevUnit,
+      strict: prevStrict,
+      ...(pureAffine && invTransform
+        ? {
+            op: {
+              partNames: unique,
+              transform,
+              inverseTransform: invTransform,
+              deltaCode: syncRes.deltaCode,
+            },
+          }
+        : {}),
+    };
+
+    const notice =
+      unique.length === 1
+        ? t(`已更新 @${unique[0]} 变换（代码已同步）`, `Updated @${unique[0]} transform (code synced)`)
+        : t(
+            `已更新 ${unique.length} 个零件变换（代码已同步）`,
+            `Updated transforms for ${unique.length} parts (code synced)`,
+          );
+
+    setSceneUndoStack((prev) => [...prev.slice(-39), prevEntry]);
+    setSceneRedoStack([]);
+    latestScultaCodeRef.current = syncRes.nextCode;
+    setCodeDraft(syncRes.nextCode);
+    setCodeError(null);
+    showViewportNotice(notice);
+
+    if (!pureAffine) {
+      scultaNonAffineInFlightRef.current += 1;
+    }
+    try {
+      const hadPendingNonAffine = scultaNonAffineInFlightRef.current > 0;
+      const next = await enqueueScultaMutation(() =>
+        evalScript({
+          code: syncRes.nextCode,
+          baseCode,
+          deltaCode: syncRes.deltaCode,
+          strict: prevStrict,
+          unit: prevUnit,
+          replace: false,
+          compact: true,
+        })
+      );
+      if (pureAffine && !hadPendingNonAffine) {
+        viewportActionsRef.current?.skipGlbReloadForRevision(next.revision);
+      }
+      applySnapshot(next, {
+        preserveCodeDraft: latestScultaCodeRef.current !== next.code,
+      });
+      if (next.permissiveWarning) {
+        setImportNotice(next.permissiveWarning);
+      }
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : t("操作失败", "Action failed");
+      setCodeError(msg);
+      if (latestScultaCodeRef.current === syncRes.nextCode) {
+        setSceneUndoStack((prev) => prev.slice(0, -1));
+        latestScultaCodeRef.current = prevEntry.code;
+        setCodeDraft(prevEntry.code);
+      }
+      showViewportNotice(t(`操作失败：${msg.slice(0, 60)}`, `Failed: ${msg.slice(0, 60)}`), 6000);
+      return false;
+    } finally {
+      if (!pureAffine) {
+        scultaNonAffineInFlightRef.current = Math.max(0, scultaNonAffineInFlightRef.current - 1);
+      }
+    }
   };
 
   const handleTransformPart = (partName: string, transform: PartTransformPayload) => {
     void handleTransformParts([partName], transform);
   };
 
+  const handleBobUndo = async () => {
+    const stack = bobHistoryRef.current;
+    if (stack.length === 0) return;
+    const prev = stack[stack.length - 1];
+    const currentEntry: BobHistoryEntry = {
+      code: latestBobCodeRef.current,
+      strict: strictMode,
+      op: prev.op,
+    };
+
+    setBobUndoStack(stack.slice(0, -1));
+    setBobRedoStack((redo) => [...redo.slice(-39), currentEntry]);
+
+    const appliedLocal = Boolean(
+      prev.op &&
+        prev.op.partNames.length > 0 &&
+        viewportActionsRef.current?.applyLocalTransform(prev.op.partNames, prev.op.inverseTransform)
+    );
+    latestBobCodeRef.current = prev.code;
+    setBobCodeDraft(prev.code);
+    setStrictMode(prev.strict);
+    showViewportNotice(
+      t("已撤销上一步（Ctrl+Y / Ctrl+Shift+Z 可重做）", "Undid last step (Ctrl+Y / Ctrl+Shift+Z to redo)"),
+      3200
+    );
+
+    if (!appliedLocal) {
+      bobNonAffineInFlightRef.current += 1;
+    }
+    try {
+      const hadPendingNonAffine = bobNonAffineInFlightRef.current > 0;
+      const next = await enqueueBobMutation(() =>
+        prev.code.trim() ? evalBobScript({ code: prev.code, strict: prev.strict }) : resetBobScene()
+      );
+      if (appliedLocal && !hadPendingNonAffine) {
+        viewportActionsRef.current?.skipGlbReloadForRevision(next.revision);
+      }
+      applyBobSnapshot(next, {
+        preserveCodeDraft: latestBobCodeRef.current !== next.code,
+      });
+    } catch (err) {
+      showViewportNotice(err instanceof Error ? err.message : t("撤销失败", "Undo failed"), 4500);
+    } finally {
+      if (!appliedLocal) {
+        bobNonAffineInFlightRef.current = Math.max(0, bobNonAffineInFlightRef.current - 1);
+      }
+    }
+  };
+
+  const handleBobRedo = async () => {
+    const stack = bobRedoHistoryRef.current;
+    if (stack.length === 0) return;
+    const target = stack[stack.length - 1];
+    const currentEntry: BobHistoryEntry = {
+      code: latestBobCodeRef.current,
+      strict: strictMode,
+      op: target.op,
+    };
+
+    setBobRedoStack(stack.slice(0, -1));
+    setBobUndoStack((hist) => [...hist.slice(-39), currentEntry]);
+
+    const appliedLocal = Boolean(
+      target.op &&
+        target.op.partNames.length > 0 &&
+        viewportActionsRef.current?.applyLocalTransform(target.op.partNames, target.op.transform)
+    );
+    latestBobCodeRef.current = target.code;
+    setBobCodeDraft(target.code);
+    setStrictMode(target.strict);
+    showViewportNotice(t("已重做（代码已同步）", "Redone (code synced)"), 2800);
+
+    if (!appliedLocal) {
+      bobNonAffineInFlightRef.current += 1;
+    }
+    try {
+      const hadPendingNonAffine = bobNonAffineInFlightRef.current > 0;
+      const next = await enqueueBobMutation(() =>
+        target.code.trim() ? evalBobScript({ code: target.code, strict: target.strict }) : resetBobScene()
+      );
+      if (appliedLocal && !hadPendingNonAffine) {
+        viewportActionsRef.current?.skipGlbReloadForRevision(next.revision);
+      }
+      applyBobSnapshot(next, {
+        preserveCodeDraft: latestBobCodeRef.current !== next.code,
+      });
+    } catch (err) {
+      showViewportNotice(err instanceof Error ? err.message : t("重做失败", "Redo failed"), 4500);
+    } finally {
+      if (!appliedLocal) {
+        bobNonAffineInFlightRef.current = Math.max(0, bobNonAffineInFlightRef.current - 1);
+      }
+    }
+  };
+
   const handleUndo = async () => {
-    if (evalBusy) return;
-    if (sceneHistory.length > 0) {
-      const prev = sceneHistory[sceneHistory.length - 1];
-      const currentSnap = {
-        code: snapshot?.code ?? codeDraft,
-        unit: (snapshot?.unit || "mm") as ScultaUnit,
+    if (activeEngine === "bob") {
+      await handleBobUndo();
+      return;
+    }
+    const stack = sceneHistoryRef.current;
+    if (stack.length > 0) {
+      const prev = stack[stack.length - 1];
+      const currentEntry: SceneHistoryEntry = {
+        code: latestScultaCodeRef.current,
+        unit: latestScultaUnitRef.current,
         strict: strictMode,
+        op: prev.op,
       };
-      setEvalBusy(true);
+
+      setSceneUndoStack(stack.slice(0, -1));
+      setSceneRedoStack((redo) => [...redo.slice(-39), currentEntry]);
       setCodeError(null);
+
+      const appliedLocal = Boolean(
+        prev.op &&
+          prev.op.partNames.length > 0 &&
+          viewportActionsRef.current?.applyLocalTransform(prev.op.partNames, prev.op.inverseTransform)
+      );
+      latestScultaCodeRef.current = prev.code;
+      latestScultaUnitRef.current = prev.unit;
+      setCodeDraft(prev.code);
+      setStrictMode(prev.strict);
+      showViewportNotice(
+        t("已撤销上一步（Ctrl+Y / Ctrl+Shift+Z 可重做）", "Undid last step (Ctrl+Y / Ctrl+Shift+Z to redo)"),
+        3200,
+      );
+
+      if (!appliedLocal) {
+        scultaNonAffineInFlightRef.current += 1;
+      }
       try {
-        const next = await evalScript({
-          code: prev.code,
-          strict: prev.strict,
-          unit: prev.unit,
-          replace: true,
-        });
-        setSceneHistory((hist) => hist.slice(0, -1));
-        setSceneRedoHistory((redo) => [...redo.slice(-39), currentSnap]);
-        setStrictMode(prev.strict);
-        applySnapshot(next);
-        showViewportNotice(
-          t("已撤销上一步（Ctrl+Y / Ctrl+Shift+Z 可重做）", "Undid last step (Ctrl+Y / Ctrl+Shift+Z to redo)"),
-          3500,
+        const hadPendingNonAffine = scultaNonAffineInFlightRef.current > 0;
+        const next = await enqueueScultaMutation(() =>
+          runTx("undo", undefined, {
+            strict: prev.strict,
+            compact: true,
+            targetCode: prev.code,
+            targetUnit: prev.unit,
+          })
         );
+        if (appliedLocal && !hadPendingNonAffine) {
+          viewportActionsRef.current?.skipGlbReloadForRevision(next.revision);
+        }
+        applySnapshot(next, {
+          preserveCodeDraft: latestScultaCodeRef.current !== next.code,
+        });
       } catch (err) {
         setCodeError(err instanceof Error ? err.message : t("撤销失败", "Undo failed"));
       } finally {
-        setEvalBusy(false);
+        if (!appliedLocal) {
+          scultaNonAffineInFlightRef.current = Math.max(0, scultaNonAffineInFlightRef.current - 1);
+        }
       }
       return;
     }
-    setEvalBusy(true);
+
     setCodeError(null);
+    scultaNonAffineInFlightRef.current += 1;
     try {
-      const next = await runTx("undo");
+      const next = await enqueueScultaMutation(() => runTx("undo", undefined, { compact: true }));
       applySnapshot(next);
     } catch (err) {
       setCodeError(err instanceof Error ? err.message : t("撤销失败", "Undo failed"));
     } finally {
-      setEvalBusy(false);
+      scultaNonAffineInFlightRef.current = Math.max(0, scultaNonAffineInFlightRef.current - 1);
     }
   };
 
   const handleRedo = async () => {
-    if (evalBusy || sceneRedoHistory.length === 0) return;
-    const target = sceneRedoHistory[sceneRedoHistory.length - 1];
-    const currentSnap = {
-      code: snapshot?.code ?? codeDraft,
-      unit: (snapshot?.unit || "mm") as ScultaUnit,
+    if (activeEngine === "bob") {
+      await handleBobRedo();
+      return;
+    }
+    const stack = sceneRedoHistoryRef.current;
+    if (stack.length === 0) return;
+    const target = stack[stack.length - 1];
+    const currentEntry: SceneHistoryEntry = {
+      code: latestScultaCodeRef.current,
+      unit: latestScultaUnitRef.current,
       strict: strictMode,
+      op: target.op,
     };
-    setEvalBusy(true);
+
+    setSceneRedoStack(stack.slice(0, -1));
+    setSceneUndoStack((hist) => [...hist.slice(-39), currentEntry]);
     setCodeError(null);
+
+    const appliedLocal = Boolean(
+      target.op &&
+        target.op.partNames.length > 0 &&
+        viewportActionsRef.current?.applyLocalTransform(target.op.partNames, target.op.transform)
+    );
+    latestScultaCodeRef.current = target.code;
+    latestScultaUnitRef.current = target.unit;
+    setCodeDraft(target.code);
+    setStrictMode(target.strict);
+    showViewportNotice(t("已重做（代码已同步）", "Redone (code synced)"), 2800);
+
+    if (!appliedLocal) {
+      scultaNonAffineInFlightRef.current += 1;
+    }
     try {
-      const next = await evalScript({
-        code: target.code,
-        strict: target.strict,
-        unit: target.unit,
-        replace: true,
+      const hadPendingNonAffine = scultaNonAffineInFlightRef.current > 0;
+      const next = await enqueueScultaMutation(() =>
+        runTx("redo", undefined, {
+          strict: target.strict,
+          compact: true,
+          targetCode: target.code,
+          targetUnit: target.unit,
+        })
+      );
+      if (appliedLocal && !hadPendingNonAffine) {
+        viewportActionsRef.current?.skipGlbReloadForRevision(next.revision);
+      }
+      applySnapshot(next, {
+        preserveCodeDraft: latestScultaCodeRef.current !== next.code,
       });
-      setSceneRedoHistory((redo) => redo.slice(0, -1));
-      setSceneHistory((hist) => [...hist.slice(-39), currentSnap]);
-      setStrictMode(target.strict);
-      applySnapshot(next);
-      showViewportNotice(t("已重做（代码已同步）", "Redone (code synced)"), 3000);
     } catch (err) {
       setCodeError(err instanceof Error ? err.message : t("重做失败", "Redo failed"));
     } finally {
-      setEvalBusy(false);
+      if (!appliedLocal) {
+        scultaNonAffineInFlightRef.current = Math.max(0, scultaNonAffineInFlightRef.current - 1);
+      }
     }
   };
 
   const handleReset = async () => {
     setEvalBusy(true);
     setCodeError(null);
+    scultaNonAffineInFlightRef.current += 1;
     try {
-      const next = await runTx("reset");
-      setSceneHistory([]);
-      setSceneRedoHistory([]);
+      const next = await enqueueScultaMutation(() => runTx("reset"));
+      setSceneUndoStack([]);
+      setSceneRedoStack([]);
       setSelectedPart(null);
       applySnapshot(next);
     } catch (err) {
       setCodeError(err instanceof Error ? err.message : t("清空失败", "Reset failed"));
     } finally {
+      scultaNonAffineInFlightRef.current = Math.max(0, scultaNonAffineInFlightRef.current - 1);
       setEvalBusy(false);
     }
   };
@@ -905,22 +1662,28 @@ export default function App() {
   const handleUnitChange = async (unit: ScultaUnit) => {
     setEvalBusy(true);
     setCodeError(null);
+    scultaNonAffineInFlightRef.current += 1;
     try {
-      const next = await updateSessionUnit(unit);
+      const next = await enqueueScultaMutation(() => updateSessionUnit(unit));
       applySnapshot(next);
     } catch (err) {
       setCodeError(err instanceof Error ? err.message : t("切换单位失败", "Failed to change unit"));
     } finally {
+      scultaNonAffineInFlightRef.current = Math.max(0, scultaNonAffineInFlightRef.current - 1);
       setEvalBusy(false);
     }
   };
 
   const handleExportBackup = () => {
+    const activeScultaCode = codeDraft || snapshot?.code || "";
+    const activeBobCode = bobCodeDraft || bobSnapshot?.code || "";
     const payload = createProjectBackup({
       threads,
       activeThreadId,
       activeMessages: messages,
-      scriptCode: codeDraft || snapshot?.code || "",
+      engine: activeEngine,
+      scriptCode: activeEngine === "bob" ? activeBobCode : activeScultaCode,
+      bobCode: activeBobCode,
       unit: (snapshot?.unit || "mm") as ScultaUnit,
       strictMode,
       modelPresetId,
@@ -930,7 +1693,7 @@ export default function App() {
   };
 
   const handleImportBackup = async (file: File): Promise<{ ok: boolean; message: string }> => {
-    if (chatLoading || evalBusy) {
+    if (chatLoading || evalBusy || bobEvalBusy || switchingEngine) {
       return {
         ok: false,
         message: t("当前正在执行建模任务，请稍后再导入备份。", "A modeling task is running. Try importing again shortly."),
@@ -973,7 +1736,10 @@ export default function App() {
       setMessages([]);
     }
 
-    setSceneHistory([]);
+    setSceneUndoStack([]);
+    setSceneRedoStack([]);
+    setBobUndoStack([]);
+    setBobRedoStack([]);
     setSelectedPart(null);
     setCodeError(null);
     setImportNotice(null);
@@ -983,7 +1749,72 @@ export default function App() {
         ? t(`已恢复 ${parsed.threads.length} 条对话`, `Restored ${parsed.threads.length} chat(s)`)
         : t("未包含对话历史", "No chat history included");
 
+    const targetEngine: ModelingEngine =
+      parsed.engine === "bob" || (!parsed.engine && parsed.hasBobCode && !parsed.hasScriptCode)
+        ? "bob"
+        : "sculta";
+
+    if (targetEngine !== activeEngine) {
+      setSwitchingEngine(true);
+      try {
+        const status = await switchModelingEngine(targetEngine);
+        setEnginesStatus(status);
+        setActiveEngine(targetEngine);
+        setViewportMode("3d");
+      } catch (err) {
+        setSwitchingEngine(false);
+        const errMsg = err instanceof Error ? err.message : t("切换引擎失败", "Failed to switch engine");
+        return { ok: false, message: errMsg };
+      } finally {
+        setSwitchingEngine(false);
+      }
+    }
+
+    if (targetEngine === "bob") {
+      const bobScript = parsed.bobCode.trim() ? parsed.bobCode : parsed.scriptCode;
+      if (bobScript.trim()) {
+        latestBobCodeRef.current = bobScript;
+        setBobCodeDraft(bobScript);
+        setBobEvalBusy(true);
+        try {
+          const next = await evalBobScript({ code: bobScript, strict: nextStrict });
+          applyBobSnapshot(next, { preserveCodeDraft: !next.observation.ok });
+          setViewportMode("3d");
+          fetchEnginesStatus().then(setEnginesStatus).catch(() => {});
+          const msg = t(
+            `${threadCountText}与 Bob-Pipe 脚本。`,
+            `${threadCountText} and Bob-Pipe script.`,
+          );
+          showViewportNotice(t(`备份已恢复：${msg}`, `Backup restored: ${msg}`), 5500);
+          return { ok: true, message: msg };
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : t("Bob 脚本执行失败", "Bob script execution failed");
+          const msg = t(
+            `${threadCountText}与 Bob 脚本，但重建模型失败：${errMsg.slice(0, 80)}`,
+            `${threadCountText} and Bob script, but rebuild failed: ${errMsg.slice(0, 80)}`,
+          );
+          showViewportNotice(msg, 6500);
+          return { ok: false, message: msg };
+        } finally {
+          setBobEvalBusy(false);
+        }
+      }
+
+      const msg = t(
+        `${threadCountText}（已切换至 Bob，备份中未包含脚本）。`,
+        `${threadCountText} (switched to Bob, no script in backup).`,
+      );
+      showViewportNotice(t(`备份已恢复：${msg}`, `Backup restored: ${msg}`), 5000);
+      return { ok: true, message: msg };
+    }
+
+    if (parsed.hasBobCode && parsed.bobCode.trim()) {
+      latestBobCodeRef.current = parsed.bobCode;
+      setBobCodeDraft(parsed.bobCode);
+    }
+
     if (parsed.scriptCode.trim()) {
+      latestScultaCodeRef.current = parsed.scriptCode;
       setCodeDraft(parsed.scriptCode);
       setEvalBusy(true);
       try {
@@ -1120,9 +1951,53 @@ export default function App() {
     setFocusComposerTick((n) => n + 1);
   };
 
+  const clearProgressTimer = () => {
+    if (progressClearTimerRef.current !== null) {
+      window.clearTimeout(progressClearTimerRef.current);
+      progressClearTimerRef.current = null;
+    }
+  };
+
+  const advanceModelingProgress = (
+    engine: ModelingEngine,
+    rawStage: string | undefined,
+    text: string | undefined,
+    turn?: number,
+    maxTurns?: number
+  ) => {
+    setModelingProgress((prev) => {
+      const stage = normalizeProgressStage(rawStage);
+      const nextTurn = typeof turn === "number" && turn >= 0 ? turn : prev?.turn ?? 0;
+      const nextMaxTurns =
+        typeof maxTurns === "number" && maxTurns > 0 ? maxTurns : prev?.maxTurns ?? 7;
+      const startedAt = prev?.startedAt ?? Date.now();
+      return {
+        engine,
+        stage,
+        text: text || prev?.text || "",
+        turn: nextTurn,
+        maxTurns: nextMaxTurns,
+        percent: computeModelingProgressPercent(stage, nextTurn, nextMaxTurns, prev?.percent ?? 0),
+        startedAt,
+      };
+    });
+  };
+
+  const bumpModelingProgress = (delta: number) => {
+    setModelingProgress((prev) => {
+      if (!prev || prev.completed) return prev;
+      return {
+        ...prev,
+        percent: Math.min(95, Math.max(prev.percent, Math.round(prev.percent + delta))),
+      };
+    });
+  };
+
   const handleStopModeling = () => {
     if (agentAbortRef.current) {
-      setStreamingStatus(t("正在中断建模...", "Stopping generation..."));
+      const stopText = t("正在中断建模...", "Stopping generation...");
+      setStreamingStatus(stopText);
+      setModelingProgress((prev) => (prev ? { ...prev, text: stopText } : prev));
       agentAbortRef.current.abort();
     }
   };
@@ -1132,11 +2007,14 @@ export default function App() {
       agentAbortRef.current.abort();
       agentAbortRef.current = null;
     }
+    clearProgressTimer();
 
     const controller = new AbortController();
     agentAbortRef.current = controller;
     const accumulatedTrace: ToolTraceEntry[] = [];
     let settled = false;
+    let completedSuccessfully = false;
+    const runStartedAt = Date.now();
 
     const targetThreadId = activeThreadId;
     const userMsg: ChatMessage = {
@@ -1160,16 +2038,35 @@ export default function App() {
     setMessages(messagesWithUser);
     syncThreadMessages(targetThreadId, messagesWithUser);
     setChatLoading(true);
-    setStreamingStatus(t("正在连接 Gemini 与 Sculta 内核...", "Connecting to model & Sculta kernel..."));
+    const initialConnectText =
+      activeEngine === "bob"
+        ? t("正在连接 Bob 引擎...", "Connecting to Bob engine...")
+        : t("正在连接模型与 Sculta 内核...", "Connecting to model & Sculta kernel...");
+    setStreamingStatus(initialConnectText);
+    setModelingProgress({
+      engine: activeEngine,
+      stage: "connecting",
+      text: initialConnectText,
+      turn: 0,
+      maxTurns: 7,
+      percent: 8,
+      startedAt: runStartedAt,
+    });
     setLiveToolTrace([]);
     setStreamingNewParts([]);
     setCodeError(null);
 
     try {
-      const preAiSnap = snapshot
+      const preAiSnap: SceneHistoryEntry | null = snapshotRef.current
         ? {
-            code: snapshot.code,
-            unit: (snapshot.unit || "mm") as ScultaUnit,
+            code: snapshotRef.current.code,
+            unit: (snapshotRef.current.unit || "mm") as ScultaUnit,
+            strict: strictMode,
+          }
+        : null;
+      const preBobSnap: BobHistoryEntry | null = bobSnapshotRef.current
+        ? {
+            code: bobSnapshotRef.current.code,
             strict: strictMode,
           }
         : null;
@@ -1184,6 +2081,115 @@ export default function App() {
           ? apiCards.find((card) => card.id === activeApiCardId && isValidCustomProviderConfig(card)) || null
           : null;
       const useCustomProvider = Boolean(activeCard);
+
+      if (activeEngine === "bob") {
+        setStreamingStatus(t("正在连接 Bob 引擎...", "Connecting to Bob engine..."));
+        const bobResult = await streamBobAgentMessage(
+          {
+            message: text,
+            images: images.map((img) => ({
+              mimeType: img.mimeType,
+              data: img.data,
+              name: img.name,
+            })),
+            history: historyPayload,
+            model: activeCard ? activeCard.model : selectedPreset.model,
+            thinkingLevel: activeCard ? undefined : selectedPreset.thinkingLevel,
+            strict: strictMode,
+            ...(useCustomProvider && activeCard
+              ? {
+                  customProvider: {
+                    provider: activeCard.provider,
+                    baseUrl: activeCard.baseUrl,
+                    model: activeCard.model,
+                    supportsVision: activeCard.supportsVision,
+                    allowLocal: activeCard.allowLocal,
+                    apiKey: apiCardKeys[activeCard.id] || "",
+                  },
+                }
+              : {}),
+          },
+          {
+            signal: controller.signal,
+            onStatus: (payload) => {
+              if (payload?.text) setStreamingStatus(payload.text);
+              advanceModelingProgress(
+                "bob",
+                payload?.stage,
+                payload?.text,
+                payload?.turn,
+                payload?.maxTurns
+              );
+            },
+            onTool: (entry) => {
+              accumulatedTrace.push(entry);
+              setLiveToolTrace([...accumulatedTrace]);
+              bumpModelingProgress(3);
+            },
+            onSnapshot: (nextBob) => {
+              applyBobSnapshot(nextBob);
+              bumpModelingProgress(4);
+            },
+            onQuota: (q) => setModelQuota(q),
+          }
+        );
+        settled = true;
+        if (bobResult.quota) setModelQuota(bobResult.quota);
+        const finalBobSnap = bobResult.response?.bobSnapshot || bobResult.snapshot;
+        if (finalBobSnap) {
+          if (preBobSnap && preBobSnap.code !== finalBobSnap.code) {
+            setBobUndoStack((prev) => [...prev.slice(-39), preBobSnap]);
+            setBobRedoStack([]);
+          }
+          applyBobSnapshot(finalBobSnap);
+        }
+        fetchEnginesStatus().then(setEnginesStatus).catch(() => {});
+        if (bobResult.aborted) {
+          const assistantMsg: ChatMessage = {
+            id: `a_bob_abort_${Date.now()}`,
+            role: "assistant",
+            text: t("已中断 Bob 建模任务。", "Bob modeling stopped."),
+            toolTrace: accumulatedTrace.length > 0 ? accumulatedTrace : undefined,
+          };
+          const nextMessages = [...messagesWithUser, assistantMsg];
+          syncThreadMessages(targetThreadId, nextMessages);
+          if (activeThreadIdRef.current === targetThreadId) setMessages(nextMessages);
+        } else if (bobResult.response) {
+          const res = bobResult.response;
+          const assistantMsg: ChatMessage = {
+            id: `a_bob_${Date.now()}`,
+            role: "assistant",
+            text: res.reply,
+            toolTrace: res.toolTrace || accumulatedTrace,
+            harness: res.harness,
+            model: res.model,
+            fallbackUsed: res.fallbackUsed,
+            elapsedMs: res.elapsedMs,
+          };
+          const nextMessages = [...messagesWithUser, assistantMsg];
+          syncThreadMessages(targetThreadId, nextMessages);
+          if (activeThreadIdRef.current === targetThreadId) setMessages(nextMessages);
+          completedSuccessfully = true;
+          const finalElapsedMs =
+            typeof res.elapsedMs === "number" ? res.elapsedMs : Date.now() - runStartedAt;
+          setModelingProgress((prev) => ({
+            engine: "bob",
+            stage: "done",
+            text: t("Bob 建模完成", "Bob modeling complete"),
+            turn: prev?.turn ?? 0,
+            maxTurns: prev?.maxTurns ?? 7,
+            percent: 100,
+            startedAt: prev?.startedAt ?? runStartedAt,
+            completed: true,
+            elapsedMs: finalElapsedMs,
+          }));
+          progressClearTimerRef.current = window.setTimeout(() => {
+            setModelingProgress(null);
+            progressClearTimerRef.current = null;
+          }, 1800);
+        }
+        return;
+      }
 
       const result = await streamAgentMessage(
         {
@@ -1216,15 +2222,24 @@ export default function App() {
           signal: controller.signal,
           onStatus: (payload) => {
             if (payload?.text) setStreamingStatus(payload.text);
+            advanceModelingProgress(
+              "sculta",
+              payload?.stage,
+              payload?.text,
+              payload?.turn,
+              payload?.maxTurns
+            );
           },
           onTrace: (entry) => {
             accumulatedTrace.push(entry);
             setLiveToolTrace([...accumulatedTrace]);
+            bumpModelingProgress(3);
           },
           onSnapshot: (payload) => {
             if (payload?.snapshot) {
               setStreamingNewParts(Array.isArray(payload.newParts) ? payload.newParts : []);
               applySnapshot(payload.snapshot);
+              bumpModelingProgress(4);
             }
           },
           onQuota: (q) => {
@@ -1240,8 +2255,8 @@ export default function App() {
       if (result.aborted) {
         if (result.snapshot) {
           if (preAiSnap && preAiSnap.code !== result.snapshot.code) {
-            setSceneHistory((prev) => [...prev.slice(-39), preAiSnap]);
-            setSceneRedoHistory([]);
+            setSceneUndoStack((prev) => [...prev.slice(-39), preAiSnap]);
+            setSceneRedoStack([]);
           }
           applySnapshot(result.snapshot);
         }
@@ -1265,20 +2280,26 @@ export default function App() {
         const res = result.response;
         if (res.snapshot) {
           if (preAiSnap && preAiSnap.code !== res.snapshot.code) {
-            setSceneHistory((prev) => [...prev.slice(-39), preAiSnap]);
-            setSceneRedoHistory([]);
+            setSceneUndoStack((prev) => [...prev.slice(-39), preAiSnap]);
+            setSceneRedoStack([]);
           }
           applySnapshot(res.snapshot);
         }
         // Silently hydrate full lint & CAD features omitted from compact SSE frames
         void fetchState()
-          .then((full) => applySnapshot(full))
+          .then((full) => {
+            if (snapshotRef.current && full.revision < snapshotRef.current.revision) return;
+            applySnapshot(full, {
+              preserveCodeDraft: latestScultaCodeRef.current !== full.code,
+            });
+          })
           .catch(() => {});
         const assistantMsg: ChatMessage = {
           id: `a_${Date.now()}`,
           role: "assistant",
           text: res.reply,
           toolTrace: res.toolTrace || accumulatedTrace,
+          harness: res.harness,
           model: res.model,
           fallbackUsed: res.fallbackUsed,
           elapsedMs: res.elapsedMs,
@@ -1288,6 +2309,24 @@ export default function App() {
         if (activeThreadIdRef.current === targetThreadId) {
           setMessages(nextMessages);
         }
+        completedSuccessfully = true;
+        const finalElapsedMs =
+          typeof res.elapsedMs === "number" ? res.elapsedMs : Date.now() - runStartedAt;
+        setModelingProgress((prev) => ({
+          engine: "sculta",
+          stage: "done",
+          text: t("Sculta 建模完成", "Sculta modeling complete"),
+          turn: prev?.turn ?? 0,
+          maxTurns: prev?.maxTurns ?? 7,
+          percent: 100,
+          startedAt: prev?.startedAt ?? runStartedAt,
+          completed: true,
+          elapsedMs: finalElapsedMs,
+        }));
+        progressClearTimerRef.current = window.setTimeout(() => {
+          setModelingProgress(null);
+          progressClearTimerRef.current = null;
+        }, 1800);
       }
     } catch (err) {
       if (controller.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
@@ -1326,6 +2365,10 @@ export default function App() {
       setStreamingStatus(null);
       setLiveToolTrace([]);
       setStreamingNewParts([]);
+      if (!completedSuccessfully) {
+        clearProgressTimer();
+        setModelingProgress(null);
+      }
     }
   };
 
@@ -1333,17 +2376,37 @@ export default function App() {
     <div className="h-screen flex flex-col bg-[#F4F5F7] text-[#111827] overflow-hidden">
       {/* Strict 3-zone Top Bar Contract */}
       <header className="h-14 shrink-0 bg-white border-b border-[#DCE0E6] px-6 flex items-center justify-between gap-8 z-30">
-        {/* Zone 1: Single-element brand wordmark */}
-        <button
-          type="button"
-          onClick={() => {
-            setActiveTab("chat");
-            setChatPanelCollapsed(false);
-          }}
-          className="font-display text-lg font-bold tracking-tight text-[#111827] whitespace-nowrap shrink-0"
-        >
-          Sculta Studio
-        </button>
+        {/* Zone 1: Brand wordmark + independent engine switcher */}
+        <div className="flex items-center gap-3 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab("chat");
+              setChatPanelCollapsed(false);
+            }}
+            className="font-display text-lg font-bold tracking-tight text-[#111827] whitespace-nowrap shrink-0"
+          >
+            Sculta Studio
+          </button>
+          <EngineSwitcher
+            activeEngine={activeEngine}
+            status={enginesStatus}
+            switching={switchingEngine}
+            disabled={chatLoading || evalBusy || bobEvalBusy}
+            onSwitch={(engine) => void handleSwitchEngine(engine)}
+          />
+          <input
+            ref={bobFileInputRef}
+            type="file"
+            accept=".pipe,.obj,.stl"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              e.target.value = "";
+              if (file) void handleBobImportFile(file);
+            }}
+          />
+        </div>
 
         {/* Zone 2: 4 clean single-line text links */}
         <nav className="flex items-center gap-6 h-full overflow-x-auto">
@@ -1375,28 +2438,51 @@ export default function App() {
           })}
         </nav>
 
-        {/* Zone 3: Sculta update + Export action + settings gear */}
+        {/* Zone 3: Engine update + Export action + settings gear */}
         <div className="flex items-center gap-2 shrink-0">
-          <ScultaUpdateButton
-            currentVersion={scultaVersion || snapshot?.scultaVersion || ""}
-            disabled={chatLoading || evalBusy}
-            onVersionChange={setScultaVersion}
-            onUpdated={(result) => {
-              setScultaVersion(result.currentVersion);
-              showViewportNotice(result.message, 5500);
-              void fetchState()
-                .then((next) => applySnapshot(next))
-                .catch(() => {});
-              setSkillInfo(null);
-            }}
-          />
-          <ExportMenu
-            disabled={!snapshot?.glbAvailable}
-            revision={snapshot?.revision ?? 0}
-            renderView={renderView}
-            scriptCode={codeDraft}
-            onExportBackup={handleExportBackup}
-          />
+          {activeEngine === "bob" ? (
+            <>
+              <BobUpdateButton
+                currentVersion={bobVersion || bobSnapshot?.bobVersion || ""}
+                disabled={chatLoading || bobEvalBusy || bobRenderBusy}
+                onVersionChange={(v) => setBobVersion(v)}
+                onUpdated={(result) => {
+                  setBobVersion(result.currentVersion);
+                  showViewportNotice(result.message, 5500);
+                  fetchEnginesStatus().then(setEnginesStatus).catch(() => {});
+                }}
+              />
+              <BobExportMenu
+                disabled={!bobSnapshot?.glbAvailable}
+                scriptCode={bobCodeDraft}
+                onImportClick={() => bobFileInputRef.current?.click()}
+                onExportBackup={handleExportBackup}
+              />
+            </>
+          ) : (
+            <>
+              <ScultaUpdateButton
+                currentVersion={scultaVersion || snapshot?.scultaVersion || ""}
+                disabled={chatLoading || evalBusy}
+                onVersionChange={setScultaVersion}
+                onUpdated={(result) => {
+                  setScultaVersion(result.currentVersion);
+                  showViewportNotice(result.message, 5500);
+                  void fetchState()
+                    .then((next) => applySnapshot(next))
+                    .catch(() => {});
+                  setSkillInfo(null);
+                }}
+              />
+              <ExportMenu
+                disabled={!snapshot?.glbAvailable}
+                revision={snapshot?.revision ?? 0}
+                renderView={renderView}
+                scriptCode={codeDraft}
+                onExportBackup={handleExportBackup}
+              />
+            </>
+          )}
           <ShortcutsButton />
           <SettingsMenu
             unit={(snapshot?.unit || "mm") as ScultaUnit}
@@ -1417,7 +2503,7 @@ export default function App() {
             openSignal={settingsOpenSignal}
             onExportBackup={handleExportBackup}
             onImportBackup={handleImportBackup}
-            backupBusy={evalBusy || chatLoading}
+            backupBusy={evalBusy || bobEvalBusy || switchingEngine || chatLoading}
           />
         </div>
       </header>
@@ -1436,7 +2522,13 @@ export default function App() {
         </main>
       ) : activeTab === "skill" ? (
         <main className="flex-1 min-h-0 flex overflow-hidden">
-          <SkillDocsView skill={skillInfo} loading={skillLoading} />
+          {activeEngine === "bob" ? (
+            <div className="flex-1 min-h-0 overflow-hidden">
+              <BobSkillPanel />
+            </div>
+          ) : (
+            <SkillDocsView skill={skillInfo} loading={skillLoading} />
+          )}
         </main>
       ) : (
         <main className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
@@ -1489,69 +2581,207 @@ export default function App() {
                 onSelectThread={handleSelectThread}
                 onDeleteThread={handleDeleteThread}
                 onClearChat={handleClearCurrentChat}
-                parts={snapshot?.observation?.parts || {}}
-                unit={snapshot?.unit || "mm"}
+                engine={activeEngine}
+                parts={activeEngine === "bob" ? bobViewportParts : snapshot?.observation?.parts || {}}
+                unit={activeEngine === "bob" ? "m" : snapshot?.unit || "mm"}
                 selectedPart={selectedPart}
                 onSelectPart={setSelectedPart}
                 focusComposerTick={focusComposerTick}
                 onRecallMessage={handleRecallMessage}
                 onStop={handleStopModeling}
                 streamingStatus={streamingStatus}
+                modelingProgress={modelingProgress}
                 liveToolTrace={liveToolTrace}
                 modelQuota={modelQuota}
                 loadingQuota={loadingQuota}
                 onRefreshQuota={() => void refreshModelQuota()}
+                onRollbackCheckpoint={async (checkpointId) => {
+                  if (chatLoading || evalBusy || bobEvalBusy) return;
+                  if (activeEngine === "bob") {
+                    setBobEvalBusy(true);
+                    bobNonAffineInFlightRef.current += 1;
+                    try {
+                      const prevBob: BobHistoryEntry | null = bobSnapshotRef.current
+                        ? { code: bobSnapshotRef.current.code, strict: strictMode }
+                        : null;
+                      const next = await enqueueBobMutation(() =>
+                        rollbackBobCheckpoint(checkpointId)
+                      );
+                      if (prevBob && prevBob.code !== next.code) {
+                        setBobUndoStack((prev) => [...prev.slice(-39), prevBob]);
+                        setBobRedoStack([]);
+                      }
+                      applyBobSnapshot(next);
+                      showViewportNotice(
+                        t("已回滚到该轮 Bob 建模前的检查点。", "Reverted to the pre-turn Bob checkpoint."),
+                        4200
+                      );
+                    } catch (err) {
+                      showViewportNotice(
+                        err instanceof Error ? err.message : t("回滚检查点失败", "Checkpoint rollback failed"),
+                        5000
+                      );
+                    } finally {
+                      bobNonAffineInFlightRef.current = Math.max(0, bobNonAffineInFlightRef.current - 1);
+                      setBobEvalBusy(false);
+                    }
+                    return;
+                  }
+                  setEvalBusy(true);
+                  scultaNonAffineInFlightRef.current += 1;
+                  try {
+                    const prevSnap: SceneHistoryEntry | null = snapshotRef.current
+                      ? {
+                          code: snapshotRef.current.code,
+                          unit: snapshotRef.current.unit as ScultaUnit,
+                          strict: strictMode,
+                        }
+                      : null;
+                    const next = await enqueueScultaMutation(() =>
+                      rollbackAgentCheckpoint(checkpointId)
+                    );
+                    if (prevSnap && prevSnap.code !== next.code) {
+                      setSceneUndoStack((prev) => [...prev.slice(-39), prevSnap]);
+                      setSceneRedoStack([]);
+                    }
+                    applySnapshot(next);
+                    showViewportNotice(
+                      t("已回滚到该轮建模前的安全检查点。", "Reverted to the pre-turn safety checkpoint."),
+                      4200
+                    );
+                  } catch (err) {
+                    const msg =
+                      err instanceof Error
+                        ? err.message
+                        : t("回滚检查点失败", "Checkpoint rollback failed");
+                    showViewportNotice(msg, 5000);
+                  } finally {
+                    scultaNonAffineInFlightRef.current = Math.max(0, scultaNonAffineInFlightRef.current - 1);
+                    setEvalBusy(false);
+                  }
+                }}
                 onCollapse={() => setChatPanelCollapsed(true)}
               />
             </div>
-            {activeTab === "code" && (
-              <CodePanel
-                code={codeDraft}
-                onCodeChange={setCodeDraft}
-                unit={snapshot?.unit || "mm"}
-                onUnitChange={handleUnitChange}
-                strict={strictMode}
-                onStrictChange={setStrictMode}
-                assets={snapshot?.assets || []}
-                importNotice={importNotice}
-                onImport={handleImportCode}
-                onImportAsset={(file) => void handleImportAsset(file)}
-                onRun={() => void handleRunCode()}
-                onRunPermissive={() => {
-                  setStrictMode(false);
-                  void handleRunCode(codeDraft, false);
-                }}
-                onRepairMesh={handleRepairMesh}
-                onUndo={handleUndo}
-                onRedo={() => void handleRedo()}
-                canRedo={sceneRedoHistory.length > 0}
-                onReset={handleReset}
-                busy={evalBusy || chatLoading}
-                lastError={codeError}
-                lastElapsedMs={lastElapsedMs}
-              />
-            )}
-            {activeTab === "inspect" && (
-              <InspectPanel
-                snapshot={snapshot}
-                onRefresh={handleRefreshState}
-                busy={evalBusy || chatLoading}
-              />
-            )}
+            {activeTab === "code" &&
+              (activeEngine === "bob" ? (
+                <BobCodePanel
+                  code={bobCodeDraft}
+                  snapshot={bobSnapshot}
+                  running={bobEvalBusy || chatLoading}
+                  rendering={bobRenderBusy}
+                  onCodeChange={(val) => {
+                    latestBobCodeRef.current = val;
+                    setBobCodeDraft(val);
+                  }}
+                  onRun={() => void handleRunBobCode()}
+                  onRender={(q) => void handleRenderBob(q)}
+                  onClear={() => {
+                    const prevEntry: BobHistoryEntry | null =
+                      latestBobCodeRef.current.trim()
+                        ? { code: latestBobCodeRef.current, strict: strictMode }
+                        : null;
+                    if (prevEntry) {
+                      setBobUndoStack((prev) => [...prev.slice(-39), prevEntry]);
+                      setBobRedoStack([]);
+                    }
+                    latestBobCodeRef.current = "";
+                    setBobCodeDraft("");
+                    bobNonAffineInFlightRef.current += 1;
+                    void enqueueBobMutation(() => resetBobScene())
+                      .then((next) => applyBobSnapshot(next))
+                      .catch(() => {})
+                      .finally(() => {
+                        bobNonAffineInFlightRef.current = Math.max(0, bobNonAffineInFlightRef.current - 1);
+                      });
+                  }}
+                  onImportClick={() => bobFileInputRef.current?.click()}
+                />
+              ) : (
+                <CodePanel
+                  code={codeDraft}
+                  onCodeChange={(val) => {
+                    latestScultaCodeRef.current = val;
+                    setCodeDraft(val);
+                  }}
+                  unit={snapshot?.unit || "mm"}
+                  onUnitChange={handleUnitChange}
+                  strict={strictMode}
+                  onStrictChange={setStrictMode}
+                  assets={snapshot?.assets || []}
+                  importNotice={importNotice}
+                  onImport={handleImportCode}
+                  onImportAsset={(file) => void handleImportAsset(file)}
+                  onRun={() => void handleRunCode()}
+                  onRunPermissive={() => {
+                    setStrictMode(false);
+                    void handleRunCode(latestScultaCodeRef.current, false);
+                  }}
+                  onRepairMesh={handleRepairMesh}
+                  onUndo={() => void handleUndo()}
+                  onRedo={() => void handleRedo()}
+                  canRedo={sceneRedoHistory.length > 0}
+                  onReset={handleReset}
+                  busy={evalBusy || chatLoading}
+                  lastError={codeError}
+                  lastElapsedMs={lastElapsedMs}
+                />
+              ))}
+            {activeTab === "inspect" &&
+              (activeEngine === "bob" ? (
+                <BobInspectPanel
+                  snapshot={bobSnapshot}
+                  busy={bobEvalBusy || bobRenderBusy || chatLoading}
+                  onRefresh={() => {
+                    void fetchBobState()
+                      .then((snap) => applyBobSnapshot(snap))
+                      .catch(() => {});
+                  }}
+                />
+              ) : (
+                <InspectPanel
+                  snapshot={snapshot}
+                  onRefresh={handleRefreshState}
+                  busy={evalBusy || chatLoading}
+                />
+              ))}
           </aside>
 
           {/* Right Live 3D / Studio PNG / Blueprint SVG Viewport */}
           <section className="flex-1 min-w-0 min-h-0 flex">
             <Viewport3D
+              actionsRef={viewportActionsRef}
               mode={viewportMode}
-              onModeChange={setViewportMode}
+              onModeChange={(nextMode) => {
+                if (nextMode === "png" && activeEngine === "bob") {
+                  setBobPngSource("views");
+                }
+                setViewportMode(nextMode);
+              }}
               renderView={renderView}
-              onRenderViewChange={setRenderView}
-              revision={snapshot?.revision ?? 0}
-              glbAvailable={snapshot?.glbAvailable ?? false}
-              unit={snapshot?.unit || "mm"}
-              parts={snapshot?.observation?.parts || {}}
-              isBusy={evalBusy || chatLoading}
+              onRenderViewChange={(nextView) => {
+                if (activeEngine === "bob") {
+                  setBobPngSource("views");
+                }
+                setRenderView(nextView);
+              }}
+              revision={
+                activeEngine === "bob"
+                  ? bobSnapshot?.revision ?? 0
+                  : snapshot?.revision ?? 0
+              }
+              glbAvailable={
+                activeEngine === "bob"
+                  ? bobSnapshot?.glbAvailable ?? false
+                  : snapshot?.glbAvailable ?? false
+              }
+              unit={activeEngine === "bob" ? "m" : snapshot?.unit || "mm"}
+              parts={
+                activeEngine === "bob"
+                  ? bobViewportParts
+                  : snapshot?.observation?.parts || {}
+              }
+              isBusy={evalBusy || bobEvalBusy || bobRenderBusy || chatLoading}
               selectedPart={selectedPart}
               onSelectPart={setSelectedPart}
               onMentionPart={handleMentionPart}
@@ -1564,13 +2794,50 @@ export default function App() {
               onPreviewTransformCode={handlePreviewTransformCode}
               viewportNotice={viewportNotice}
               onUndoLastAction={() => void handleUndo()}
-              canUndoAction={sceneHistory.length > 0}
+              canUndoAction={
+                activeEngine === "bob" ? bobHistory.length > 0 : sceneHistory.length > 0
+              }
               onRedoLastAction={() => void handleRedo()}
-              canRedoAction={sceneRedoHistory.length > 0}
+              canRedoAction={
+                activeEngine === "bob" ? bobRedoHistory.length > 0 : sceneRedoHistory.length > 0
+              }
               onDismissNotice={() => setViewportNotice(null)}
               isStreaming={chatLoading}
               streamingStageText={streamingStatus}
+              modelingProgress={modelingProgress}
               streamingNewParts={streamingNewParts}
+              animation={activeEngine === "bob" ? null : snapshot?.animation ?? null}
+              engineLabel={activeEngine === "bob" ? "Bob" : "Sculta"}
+              glbUrlOverride={
+                activeEngine === "bob" && bobSnapshot?.glbAvailable
+                  ? buildBobGlbUrl(bobSnapshot.revision)
+                  : undefined
+              }
+              pngUrlOverride={
+                activeEngine === "bob"
+                  ? bobSnapshot?.glbAvailable
+                    ? bobPngSource === "raytrace" && bobSnapshot.renderAvailable
+                      ? buildBobRenderImageUrl(bobSnapshot.renderRevision)
+                      : buildBobViewPngUrl(bobSnapshot.revision, renderView, 768)
+                    : ""
+                  : undefined
+              }
+              svgUrlOverride={
+                activeEngine === "bob"
+                  ? bobSnapshot?.glbAvailable
+                    ? buildBobBlueprintSvgUrl(bobSnapshot.revision)
+                    : ""
+                  : undefined
+              }
+              raytraceToggle={
+                activeEngine === "bob"
+                  ? {
+                      active: bobPngSource === "raytrace" && Boolean(bobSnapshot?.renderAvailable),
+                      available: Boolean(bobSnapshot?.renderAvailable),
+                      onSelect: () => setBobPngSource("raytrace"),
+                    }
+                  : undefined
+              }
             />
           </section>
         </main>
