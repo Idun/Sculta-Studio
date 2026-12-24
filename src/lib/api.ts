@@ -99,6 +99,43 @@ export function runScultaUpdate(): Promise<ScultaUpdateResult> {
   });
 }
 
+export function ensureScultaUpdate(minVersion?: string): Promise<ScultaUpdateResult> {
+  return apiFetch<ScultaUpdateResult>("/api/sculta/update/ensure", {
+    method: "POST",
+    body: JSON.stringify(minVersion ? { minVersion } : {}),
+  });
+}
+
+const SEMVER_RE = /^v?(\d+)\.(\d+)(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/i;
+
+export function compareSemver(a: string, b: string): number {
+  const ma = a.trim().match(SEMVER_RE);
+  const mb = b.trim().match(SEMVER_RE);
+  if (!ma || !mb) {
+    const pa = a.replace(/^v/i, "").split(".").map((n) => Number.parseInt(n, 10) || 0);
+    const pb = b.replace(/^v/i, "").split(".").map((n) => Number.parseInt(n, 10) || 0);
+    const len = Math.max(pa.length, pb.length);
+    for (let i = 0; i < len; i += 1) {
+      const da = pa[i] ?? 0;
+      const db = pb[i] ?? 0;
+      if (da > db) return 1;
+      if (da < db) return -1;
+    }
+    return 0;
+  }
+  for (let i = 1; i <= 3; i += 1) {
+    const na = Number(ma[i] ?? 0);
+    const nb = Number(mb[i] ?? 0);
+    if (na !== nb) return na > nb ? 1 : -1;
+  }
+  const preA = ma[4] || "";
+  const preB = mb[4] || "";
+  if (preA === preB) return 0;
+  if (!preA) return 1;
+  if (!preB) return -1;
+  return preA.localeCompare(preB);
+}
+
 export function evalScript(params: {
   code: string;
   strict?: boolean;
@@ -237,6 +274,7 @@ export async function streamAgentMessage(
     strict: boolean;
     selectedPart?: string | null;
     targetParts?: string[];
+    assemblyParents?: Record<string, string>;
     customProvider?: CustomProviderRequestPayload;
   },
   callbacks: StreamAgentCallbacks

@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import type { Express, Request, Response } from "express";
 import type {
@@ -14,13 +14,13 @@ import type {
   EngineRuntimeState,
   EnginesStatus,
   ModelingEngine,
-} from "./src/types";
+} from "./src/types.ts";
 import {
   ALLOWED_BOB_VIEWS,
   renderBobBlueprintSvg,
   renderBobViewPng,
   type BobViewName,
-} from "./bobViewRenderer";
+} from "./bobViewRenderer.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -170,17 +170,48 @@ function ensureInsideDir(baseDir: string, targetPath: string): string {
   return resolvedTarget;
 }
 
+const SEMVER_RE = /^v?(\d+)\.(\d+)(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/i;
+
 function compareSemver(a: string, b: string): number {
-  const pa = a.replace(/^v/i, "").split(".").map((n) => Number.parseInt(n, 10) || 0);
-  const pb = b.replace(/^v/i, "").split(".").map((n) => Number.parseInt(n, 10) || 0);
-  const len = Math.max(pa.length, pb.length);
-  for (let i = 0; i < len; i += 1) {
-    const da = pa[i] ?? 0;
-    const db = pb[i] ?? 0;
-    if (da > db) return 1;
-    if (da < db) return -1;
+  const ma = a.trim().match(SEMVER_RE);
+  const mb = b.trim().match(SEMVER_RE);
+  if (!ma || !mb) {
+    const pa = a.replace(/^v/i, "").split(".").map((n) => Number.parseInt(n, 10) || 0);
+    const pb = b.replace(/^v/i, "").split(".").map((n) => Number.parseInt(n, 10) || 0);
+    const len = Math.max(pa.length, pb.length);
+    for (let i = 0; i < len; i += 1) {
+      const da = pa[i] ?? 0;
+      const db = pb[i] ?? 0;
+      if (da > db) return 1;
+      if (da < db) return -1;
+    }
+    return 0;
   }
-  return 0;
+  for (let i = 1; i <= 3; i += 1) {
+    const na = Number(ma[i] ?? 0);
+    const nb = Number(mb[i] ?? 0);
+    if (na !== nb) return na > nb ? 1 : -1;
+  }
+  const preA = ma[4] || "";
+  const preB = mb[4] || "";
+  if (preA === preB) return 0;
+  if (!preA) return 1;
+  if (!preB) return -1;
+  return preA.localeCompare(preB);
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number
+): Promise<globalThis.Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function validateAllowedReleaseUrl(urlStr: string): URL {
@@ -205,10 +236,13 @@ class BobEngineManager {
   private cachedScenes = "";
   private installedVersion = "";
   private updating = false;
+  private updatePromise: Promise<BobUpdateResult> | null = null;
   private ensurePromise: Promise<boolean> | null = null;
   private cachedUpdateCheck: { ts: number; data: BobUpdateCheckResult } | null = null;
+  private reconcileStarted = false;
 
   constructor() {
+    this.ensureExecutableBit();
     this.installedVersion = this.readInstalledVersion();
     this.loadSkillFiles();
   }
@@ -241,7 +275,7 @@ class BobEngineManager {
     return this.activeControllers.size;
   }
 
-  private readInstalledVersion(): string {
+  private readManifestVersion(): string {
     try {
       if (fs.existsSync(BOB_VERSION_FILE)) {
         const parsed = JSON.parse(fs.readFileSync(BOB_VERSION_FILE, "utf8")) as {
@@ -252,9 +286,89 @@ class BobEngineManager {
         }
       }
     } catch {
-      // Fallback below
+      // Ignore malformed manifest
     }
+    return "";
+  }
+
+  private writeVersionManifest(version: string): void {
+    const clean = version.trim().replace(/^v/i, "");
+    if (!clean || !SEMVER_RE.test(clean)) return;
+    try {
+      fs.mkdirSync(BOB_DIR, { recursive: true });
+      fs.writeFileSync(
+        BOB_VERSION_FILE,
+        JSON.stringify(
+          {
+            version: clean,
+            source: "https://github.com/Bndrwe/bob",
+            installedAt: new Date().toISOString(),
+          },
+          null,
+          2
+        ) + "\n",
+        "utf8"
+      );
+    } catch {
+      // Non-fatal on read-only filesystem
+    }
+  }
+
+  private probeBinaryVersion(binPath: string = BOB_BIN_PATH): string {
+    try {
+      if (!fs.existsSync(binPath)) return "";
+      if (binPath === BOB_BIN_PATH) {
+        this.ensureExecutableBit();
+      }
+      const out = execFileSync(binPath, ["--version"], {
+        timeout: 3_000,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      const match = String(out || "").match(/bob\s+v?(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?)/i);
+      return match?.[1]?.trim() || "";
+    } catch {
+      return "";
+    }
+  }
+
+  private readInstalledVersion(): string {
+    const probed = this.probeBinaryVersion();
+    const manifestVer = this.readManifestVersion();
+    if (probed) {
+      // Never downgrade version.json when the disk binary is older than the recorded target.
+      // Leaving the newer manifest intact lets startup reconciliation restore the binary.
+      if (!manifestVer || compareSemver(probed, manifestVer) > 0) {
+        this.writeVersionManifest(probed);
+      }
+      return probed;
+    }
+    if (manifestVer) return manifestVer;
     return this.isInstalled() ? "1.1.1" : "";
+  }
+
+  reconcileOnStartup(): void {
+    if (this.reconcileStarted) return;
+    this.reconcileStarted = true;
+    if (process.platform !== "linux" || process.arch !== "x64") return;
+    this.ensureExecutableBit();
+    const probed = this.probeBinaryVersion();
+    const manifestVer = this.readManifestVersion();
+    if (!probed || (manifestVer && compareSemver(manifestVer, probed) > 0)) {
+      const targetHint = manifestVer || undefined;
+      console.log(
+        `[bob] Binary version mismatch (disk=${probed || "missing"}, manifest=${manifestVer || "none"}); reconciling in background...`
+      );
+      void this.ensureMinVersion(targetHint)
+        .then((res) => {
+          console.log(`[bob] Startup reconciliation finished: v${res.currentVersion} (updated=${res.updated})`);
+        })
+        .catch((err) => {
+          console.warn("[bob] Background reconciliation failed:", err instanceof Error ? err.message : err);
+        });
+    } else if (probed && (!manifestVer || compareSemver(probed, manifestVer) > 0)) {
+      this.writeVersionManifest(probed);
+    }
   }
 
   private loadSkillFiles() {
@@ -989,29 +1103,33 @@ class BobEngineManager {
   }
 
   async checkLatestRelease(force = false): Promise<BobUpdateCheckResult> {
-    const currentVersion = this.getVersion();
+    this.ensureExecutableBit();
+    const currentVersion = this.probeBinaryVersion() || this.getVersion();
+    this.installedVersion = currentVersion;
     const installed = this.isInstalled();
     if (!force && this.cachedUpdateCheck && Date.now() - this.cachedUpdateCheck.ts < 10 * 60_000) {
       return {
         ...this.cachedUpdateCheck.data,
         installed,
         currentVersion,
+        updating: this.updating,
         updateAvailable:
           Boolean(this.cachedUpdateCheck.data.latestVersion) &&
           compareSemver(this.cachedUpdateCheck.data.latestVersion!, currentVersion) > 0,
       };
     }
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 12_000);
     try {
-      const resp = await fetch(BOB_GITHUB_API_LATEST, {
-        headers: {
-          Accept: "application/vnd.github+json",
-          "User-Agent": "sculta-studio-bob-updater",
+      const resp = await fetchWithTimeout(
+        BOB_GITHUB_API_LATEST,
+        {
+          headers: {
+            Accept: "application/vnd.github+json",
+            "User-Agent": "sculta-studio-bob-updater",
+          },
         },
-        signal: controller.signal,
-      });
+        12_000
+      );
       if (!resp.ok) {
         throw new Error(`GitHub Release 查询失败（HTTP ${resp.status}）`);
       }
@@ -1026,6 +1144,7 @@ class BobEngineManager {
         installed,
         currentVersion,
         latestVersion,
+        updating: this.updating,
         updateAvailable:
           Boolean(latestVersion) && (!installed || compareSemver(latestVersion!, currentVersion) > 0),
         releaseUrl: typeof data.html_url === "string" ? data.html_url : undefined,
@@ -1038,27 +1157,66 @@ class BobEngineManager {
         installed,
         currentVersion,
         latestVersion: this.cachedUpdateCheck?.data.latestVersion ?? null,
+        updating: this.updating,
         updateAvailable: false,
         error: err instanceof Error ? err.message : "检查 Bob 更新失败",
       };
-    } finally {
-      clearTimeout(timer);
     }
   }
 
+  async ensureMinVersion(minVersion?: string): Promise<BobUpdateResult> {
+    const cleanMin = typeof minVersion === "string" ? minVersion.trim().replace(/^v/i, "") : "";
+    this.ensureExecutableBit();
+    const probed = this.probeBinaryVersion();
+    const currentVersion = probed || this.getVersion();
+    if (
+      this.isInstalled() &&
+      probed &&
+      cleanMin &&
+      SEMVER_RE.test(cleanMin) &&
+      compareSemver(probed, cleanMin) >= 0
+    ) {
+      this.installedVersion = probed;
+      const manifestVer = this.readManifestVersion();
+      if (!manifestVer || compareSemver(probed, manifestVer) > 0) {
+        this.writeVersionManifest(probed);
+      }
+      return {
+        updated: false,
+        previousVersion: probed,
+        currentVersion: probed,
+        latestVersion: probed,
+        message: `当前 Bob 版本已满足要求（v${probed}）`,
+      };
+    }
+    const result = await this.updateBinaryFromGithub();
+    if (cleanMin && SEMVER_RE.test(cleanMin) && compareSemver(result.currentVersion, cleanMin) < 0) {
+      console.warn(
+        `[bob] Requested minVersion v${cleanMin}, but latest GitHub release is v${result.currentVersion}`
+      );
+    }
+    return result;
+  }
+
   async updateBinaryFromGithub(): Promise<BobUpdateResult> {
-    if (this.updating) {
-      throw new Error("Bob 正在更新中，请稍候。");
+    if (this.updatePromise) {
+      return this.updatePromise;
     }
     this.updating = true;
-    try {
-      const previousVersion = this.getVersion();
-      const resp = await fetch(BOB_GITHUB_API_LATEST, {
-        headers: {
-          Accept: "application/vnd.github+json",
-          "User-Agent": "sculta-studio-bob-updater",
+    const job = (async (): Promise<BobUpdateResult> => {
+      this.ensureExecutableBit();
+      const probedBefore = this.probeBinaryVersion();
+      const previousVersion = probedBefore || this.getVersion();
+      const resp = await fetchWithTimeout(
+        BOB_GITHUB_API_LATEST,
+        {
+          headers: {
+            Accept: "application/vnd.github+json",
+            "User-Agent": "sculta-studio-bob-updater",
+          },
         },
-      });
+        15_000
+      );
       if (!resp.ok) {
         throw new Error(`无法获取 Bob 最新版本信息（HTTP ${resp.status}）。`);
       }
@@ -1067,16 +1225,21 @@ class BobEngineManager {
         assets?: Array<{ name?: string; browser_download_url?: string }>;
       };
       const latestVersion = (release.tag_name || "").trim().replace(/^v/i, "");
-      if (!latestVersion) {
+      if (!latestVersion || !SEMVER_RE.test(latestVersion)) {
         throw new Error("未获取到有效的 Bob 发布版本号。");
       }
-      if (this.isInstalled() && compareSemver(latestVersion, previousVersion) <= 0) {
+      if (this.isInstalled() && probedBefore && compareSemver(latestVersion, probedBefore) <= 0) {
+        this.installedVersion = probedBefore;
+        const manifestVer = this.readManifestVersion();
+        if (!manifestVer || compareSemver(probedBefore, manifestVer) > 0) {
+          this.writeVersionManifest(probedBefore);
+        }
         return {
           updated: false,
-          previousVersion,
-          currentVersion: previousVersion,
+          previousVersion: probedBefore,
+          currentVersion: probedBefore,
           latestVersion,
-          message: `当前 Bob 已是最新版本 v${previousVersion}`,
+          message: `当前 Bob 已是最新版本 v${probedBefore}`,
         };
       }
 
@@ -1091,8 +1254,8 @@ class BobEngineManager {
       const sumUrl = validateAllowedReleaseUrl(sumAsset.browser_download_url);
 
       const [binResp, sumResp] = await Promise.all([
-        fetch(binUrl.href, { headers: { "User-Agent": "sculta-studio-bob-updater" } }),
-        fetch(sumUrl.href, { headers: { "User-Agent": "sculta-studio-bob-updater" } }),
+        fetchWithTimeout(binUrl.href, { headers: { "User-Agent": "sculta-studio-bob-updater" } }, 60_000),
+        fetchWithTimeout(sumUrl.href, { headers: { "User-Agent": "sculta-studio-bob-updater" } }, 15_000),
       ]);
       if (!binResp.ok || !sumResp.ok) {
         throw new Error("下载 Bob 二进制或校验和失败，请稍后重试。");
@@ -1112,64 +1275,83 @@ class BobEngineManager {
         throw new Error("Bob 安装包 SHA256 校验未通过，已放弃替换。");
       }
 
-      // Stop any running Bob processes before swapping binary
-      for (const ctrl of Array.from(this.activeControllers)) {
-        try {
-          ctrl.abort();
-        } catch {
-          // Ignore
-        }
-      }
-
       fs.mkdirSync(BOB_DIR, { recursive: true });
       const tmpPath = path.join(BOB_DIR, `.bob-linux-x86_64.${Date.now()}.tmp`);
-      fs.writeFileSync(tmpPath, binBuf, { mode: 0o755 });
-      fs.chmodSync(tmpPath, 0o755);
-      fs.renameSync(tmpPath, BOB_BIN_PATH);
-      fs.writeFileSync(
-        path.join(BOB_DIR, "SHA256SUMS"),
-        `${expectedHash}  bob-linux-x86_64\n`,
-        "utf8"
-      );
-      fs.writeFileSync(
-        BOB_VERSION_FILE,
-        JSON.stringify(
-          {
-            version: latestVersion,
-            source: "https://github.com/Bndrwe/bob",
-            installedAt: new Date().toISOString(),
+      try {
+        fs.writeFileSync(tmpPath, binBuf, { mode: 0o755 });
+        fs.chmodSync(tmpPath, 0o755);
+
+        // Smoke-test downloaded binary before replacing existing executable
+        const verifiedVersion = this.probeBinaryVersion(tmpPath);
+        if (!verifiedVersion) {
+          throw new Error("下载的 Bob 二进制自检失败（无法读取版本号），已放弃替换。");
+        }
+
+        // Stop any running Bob processes before swapping binary
+        for (const ctrl of Array.from(this.activeControllers)) {
+          try {
+            ctrl.abort();
+          } catch {
+            // Ignore
+          }
+        }
+
+        fs.renameSync(tmpPath, BOB_BIN_PATH);
+        fs.writeFileSync(
+          path.join(BOB_DIR, "SHA256SUMS"),
+          `${expectedHash}  bob-linux-x86_64\n`,
+          "utf8"
+        );
+        const finalVersion = verifiedVersion || latestVersion;
+        this.writeVersionManifest(finalVersion);
+
+        this.installedVersion = finalVersion;
+        this.cachedSpec = "";
+        this.loadSkillFiles();
+        this.cachedUpdateCheck = {
+          ts: Date.now(),
+          data: {
+            installed: true,
+            currentVersion: finalVersion,
+            latestVersion,
+            updating: false,
+            updateAvailable: compareSemver(latestVersion, finalVersion) > 0,
           },
-          null,
-          2
-        ) + "\n",
-        "utf8"
-      );
+        };
 
-      this.installedVersion = latestVersion;
-      this.cachedSpec = "";
-      this.cachedUpdateCheck = {
-        ts: Date.now(),
-        data: {
-          installed: true,
-          currentVersion: latestVersion,
+        return {
+          updated: true,
+          previousVersion,
+          currentVersion: finalVersion,
           latestVersion,
-          updateAvailable: false,
-        },
-      };
+          message: `Bob 已通过 SHA256 校验并更新至 v${finalVersion}`,
+        };
+      } catch (err) {
+        try {
+          if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+        } catch {
+          // Ignore cleanup errors
+        }
+        throw err;
+      }
+    })();
 
-      return {
-        updated: true,
-        previousVersion,
-        currentVersion: latestVersion,
-        latestVersion,
-        message: `Bob 已通过 SHA256 校验并更新至 v${latestVersion}`,
-      };
+    this.updatePromise = job;
+    try {
+      return await job;
     } finally {
       this.updating = false;
+      this.updatePromise = null;
     }
   }
 
-  buildSystemInstruction(rec: BobSessionRecord, specText: string, hasImages: boolean): string {
+  buildSystemInstruction(
+    rec: BobSessionRecord,
+    specText: string,
+    hasImages: boolean,
+    targetParts: string[] = [],
+    subjectTypes: string[] = []
+  ): string {
     const partNames = Object.keys(rec.observation.parts || {});
     const partsSummary =
       partNames.length > 0
@@ -1181,35 +1363,82 @@ class BobEngineManager {
             .join("; ")
         : "（当前场景为空）";
 
+    const validTargets = targetParts.filter((name) => Boolean(rec.observation.parts?.[name]));
+    const targetSection =
+      validTargets.length > 0
+        ? [
+            "",
+            "## 本次 @ 指定的目标零件（请重点只修改这些对象）",
+            ...validTargets.map((name) => {
+              const p = rec.observation.parts[name];
+              return `- @${name}: faces=${p.faces}, wt=${p.watertight ? "ok" : "NO"}, bbox=${JSON.stringify(p.bbox_min)}..${JSON.stringify(p.bbox_max)}`;
+            }),
+            `> **重要约束**：仅对上述 \`@\` 指定的零件执行修改（例如追加 \`${validTargets[0]} = ${validTargets[0]} | ...\` 并使用 \`replace: false\`）；**严禁使用 \`replace: true\` 清空整场或丢弃其他未提及零件**。`,
+          ].join("\n")
+        : "";
+
+    const bobSubjectRules: Record<string, string> = {
+      character:
+        "- 人物/角色：合理头身比与自然姿态，分件命名（`char_head`/`char_torso`/`char_arm_l/r`/`char_leg_l/r`/服饰），圆润轮廓并落地。",
+      scene:
+        "- 场景/空间：统一地平面 Z=0 与前中后景布局，各景物独立命名着色，不合并成单网格。",
+      object:
+        "- 物体/产品：准确外轮廓比例、对称性、壁厚/倒角/镂空与接口结构。",
+      architecture:
+        "- 建筑/室外：米制 Z-up，主体体量+屋顶/檐口/立柱/门窗分件，重复构件参数化。",
+      interior:
+        "- 室内/家具：米制 Z-up，开放/剖切墙便于观察，家具按人体工学尺度独立分件。",
+      vehicle_mech:
+        "- 载具/机械：拆解车体/机架、轮轴、传动、支架与外壳，保持装配间隙与水密。",
+    };
+    const pickedBobRules = subjectTypes
+      .map((t) => bobSubjectRules[t])
+      .filter((s): s is string => Boolean(s));
+    const subjectSection =
+      pickedBobRules.length > 0
+        ? [
+            "",
+            "## 本次参考图主体建模重点（用户勾选项）",
+            ...pickedBobRules,
+          ].join("\n")
+        : "";
+
+    const MAX_CODE_PREVIEW = 12000;
+    const isCodeTruncated = rec.code.length > MAX_CODE_PREVIEW;
+    const codePreview = rec.code.trim()
+      ? isCodeTruncated
+        ? `当前脚本（共 ${rec.code.length} 字符，已截断前 ${MAX_CODE_PREVIEW} 字符；请勿 replace: true 覆盖整场，增量修改用 replace: false）:\n\`\`\`pipe\n${rec.code.slice(0, MAX_CODE_PREVIEW)}\n# ... (截断)\n\`\`\``
+        : `当前脚本:\n\`\`\`pipe\n${rec.code}\n\`\`\``
+      : "当前脚本: （空）";
+
     const assetsList = Array.from(rec.assets.keys());
-    const skillBlock = this.cachedSkill ? `\n\n## Bob Skill\n${this.cachedSkill}` : "";
+    const skillBlock = this.cachedSkill
+      ? `\n\n## Bob Skill 要点\n${this.cachedSkill.slice(0, 2600)}`
+      : "";
     const scenesHint = this.cachedScenes
-      ? `\n\n## Scenes Reference Summary\n${this.cachedScenes.slice(0, 2600)}`
+      ? `\n\n## Scenes 参考摘要\n${this.cachedScenes.slice(0, 1000)}`
       : "";
 
     return [
-      "你是运行在独立 Bob 引擎模式下的 3D 建模与路径追踪工程师。",
-      "你当前使用的是 **Bob-Pipe** 语言（与 Sculta 引擎完全独立，单位默认米制 m、Z 轴向上、角度制）。",
-      "输出与回复请使用简体中文，保持清晰简明，说明模型结构、尺寸、是否密封以及导出/渲染状态。",
+      "你是运行在独立 Bob 引擎模式下的 3D 建模工程师，使用 **Bob-Pipe** 语言（米制 m、Z 轴向上、角度制）。用简体中文简明回复。",
       "",
-      "## 工作流程",
-      "1. 调用 bob_eval(code, replace?) 编写并运行 Bob-Pipe 脚本；Bob 会返回每个零件的水密性 (watertight)、面数、体积、包围盒和警告。",
-      "2. 如有错误（含行号列号）或 watertight=false 或警告，先修复再继续，直到几何体干净密封。",
-      "3. 需要材质、动画、骨骼或场景高级语法时，可先调用 bob_spec(topic) 查阅官方规范（topic: materials | scene | anim | rig | sculta | cli | all）。",
-      "4. 若用户想看逼真的光追效果，调用 bob_render(quality='preview'|'high') 触发 Bob 内置 CPU 路径追踪渲染。",
+      "## 高效执行规则（严格遵守）",
+      "1. **首轮直接调用 `bob_eval` 建模**：禁止只输出文字规划而不调用工具，也不要在未报错前先调用 `bob_spec` 或 `bob_inspect` 拖慢速度。新建整场传 `replace: true`，在已有场景上增量优化/修改传 `replace: false`。",
+      "2. 仅在 `bob_eval` 返回语法错误或 watertight=false 时，修复后重跑（必要时再查 `bob_spec`）。",
+      "3. **按需渲染**：仅当用户明确要求「光追/路径追踪/写实渲染」时才调用 `bob_render`；普通建模请求**严禁**调用 `bob_render`（避免耗时 CPU 渲染）。",
       hasImages
-        ? "5. 用户附带了参考图片，请观察轮廓、比例、分件与材质，用 Bob-Pipe 重建出尽可能忠实的三维模型。"
+        ? "4. 参考图建模：直接观察轮廓、比例、分件与材质并在首轮调用 `bob_eval` 写出完整 Bob-Pipe 脚本。"
         : "",
+      subjectSection,
+      targetSection,
       "",
       "## 当前 Bob 场景状态",
       `版本: Bob v${this.getVersion()}`,
-      `已导入外部模型文件 (可用 load("文件名") 载入): ${assetsList.length > 0 ? assetsList.join(", ") : "无"}`,
-      `现有零件: ${partsSummary}`,
-      rec.code.trim()
-        ? `当前脚本:\n\`\`\`pipe\n${rec.code.slice(0, 3500)}\n\`\`\``
-        : "当前脚本: （空）",
+      `已导入文件: ${assetsList.length > 0 ? assetsList.join(", ") : "无"}`,
+      `现有零件 (${partNames.length}): ${partsSummary}`,
+      codePreview,
       "",
-      "## Bob-Pipe 核心语言规范 (bob spec)",
+      "## Bob-Pipe 核心语言规范",
       specText || "(请调用 bob_spec 获取最新规范)",
       skillBlock,
       scenesHint,
@@ -1239,8 +1468,9 @@ class BobEngineManager {
           summary: "缺少脚本内容",
         };
       }
-      const replace = rawArgs.replace !== false;
       const prevCode = rec.code;
+      const replace =
+        typeof rawArgs.replace === "boolean" ? rawArgs.replace : !prevCode.trim();
       const nextCode =
         replace || !prevCode.trim() ? code.trim() : `${prevCode.trim()}\n\n${code.trim()}`;
       const { observation, glbGenerated } = await this.evalCode(rec, nextCode, {
@@ -1309,6 +1539,7 @@ class BobEngineManager {
           };
         }
       }
+      const includeCode = rawArgs.includeCode === true;
       return {
         result: {
           ok: rec.observation.ok,
@@ -1316,10 +1547,19 @@ class BobEngineManager {
           warnings: rec.observation.warnings,
           log: rec.observation.log,
           assets: Array.from(rec.assets.keys()),
+          ...(includeCode
+            ? {
+                code: rec.code.slice(0, 15000),
+                codeLength: rec.code.length,
+                truncated: rec.code.length > 15000,
+              }
+            : {}),
         },
         ok: true,
         mutatedScene: false,
-        summary: `检查当前场景（${Object.keys(rec.observation.parts || {}).length} 个零件）`,
+        summary: includeCode
+          ? `读取当前 Bob 脚本（${rec.code.length} 字符）`
+          : `检查当前场景（${Object.keys(rec.observation.parts || {}).length} 个零件）`,
       };
     }
 
@@ -1419,7 +1659,8 @@ export const GEMINI_BOB_TOOLS = [
         },
         replace: {
           type: "boolean",
-          description: "为 true 时替换整个脚本（推荐），为 false 时追加到当前脚本末尾。",
+          description:
+            "为 true 时替换整个脚本（新建整场模型时使用）；为 false 时追加到当前脚本末尾（在已有场景上优化或修改部分零件时强烈推荐；未显式传入且当前场景非空时默认为 false）。",
         },
       },
       required: ["code"],
@@ -1450,6 +1691,10 @@ export const GEMINI_BOB_TOOLS = [
         asset: {
           type: "string",
           description: "可选：已导入到当前会话的 STL/OBJ 文件名。",
+        },
+        includeCode: {
+          type: "boolean",
+          description: "可选：为 true 时返回当前场景完整 Bob-Pipe 脚本，避免长脚本被截断时误改。",
         },
       },
     },
@@ -1602,6 +1847,16 @@ export function registerBobRoutes(app: Express, deps: EngineCoordinatorDeps): vo
   app.post("/api/bob/update", async (_req: Request, res: Response) => {
     try {
       const result = await bobEngine.updateBinaryFromGithub();
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post("/api/bob/update/ensure", async (req: Request, res: Response) => {
+    try {
+      const minVersion = typeof req.body?.minVersion === "string" ? req.body.minVersion : undefined;
+      const result = await bobEngine.ensureMinVersion(minVersion);
       res.json(result);
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : String(err) });

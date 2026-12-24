@@ -1,4 +1,6 @@
 import { QiCircleCheck, QiTriangleWarning, QiRefresh } from "qingicon-react";
+import { AssemblyTreeView } from "./AssemblyTreeView";
+import type { AssemblyParentMap } from "../lib/assemblyHierarchy";
 import { useI18n } from "../lib/i18n";
 import type { StudioSnapshot } from "../types";
 
@@ -6,6 +8,13 @@ interface InspectPanelProps {
   snapshot: StudioSnapshot | null;
   onRefresh: () => void;
   busy: boolean;
+  selectedPart?: string | null;
+  onSelectPart?: (partName: string | null) => void;
+  onMentionPart?: (partName: string) => void;
+  assemblyParents?: AssemblyParentMap;
+  onReparentPart?: (childPart: string, newParent: string | null) => void;
+  onAutoGroupAssembly?: () => void;
+  onFlattenAssembly?: () => void;
 }
 
 const CONTACT_LABELS: Record<string, { zh: string; en: string }> = {
@@ -22,12 +31,27 @@ function fmt(n: number, digits = 3): string {
   return n.toFixed(digits);
 }
 
-export function InspectPanel({ snapshot, onRefresh, busy }: InspectPanelProps) {
+export function InspectPanel({
+  snapshot,
+  onRefresh,
+  busy,
+  selectedPart = null,
+  onSelectPart,
+  onMentionPart,
+  assemblyParents = {},
+  onReparentPart,
+  onAutoGroupAssembly,
+  onFlattenAssembly,
+}: InspectPanelProps) {
   const { isEn, t } = useI18n();
   const parts = snapshot?.observation?.parts || {};
   const partNames = Object.keys(parts);
   const lint = snapshot?.lint;
   const unit = snapshot?.unit || "m";
+
+  const orderedPartNames = selectedPart && parts[selectedPart]
+    ? [selectedPart, ...partNames.filter((n) => n !== selectedPart)]
+    : partNames;
 
   return (
     <div className="flex flex-col h-full bg-white">
@@ -69,6 +93,26 @@ export function InspectPanel({ snapshot, onRefresh, busy }: InspectPanelProps) {
           </div>
         ) : (
           <>
+            {/* Interactive Assembly Hierarchy Tree */}
+            {onReparentPart && (
+              <section className="pb-4 border-b border-[#E5E7EB]">
+                <h3 className="text-xs font-semibold text-[#111827] mb-2.5">
+                  {t("装配体层级树", "Assembly Hierarchy")}
+                </h3>
+                <AssemblyTreeView
+                  parts={parts}
+                  assemblyParents={assemblyParents}
+                  selectedPart={selectedPart}
+                  unit={unit}
+                  onSelectPart={onSelectPart}
+                  onMentionPart={onMentionPart}
+                  onReparentPart={onReparentPart}
+                  onAutoGroup={onAutoGroupAssembly}
+                  onFlatten={onFlattenAssembly}
+                />
+              </section>
+            )}
+
             {/* Lint summary */}
             <section>
               <div className="flex items-center justify-between mb-2">
@@ -152,13 +196,26 @@ export function InspectPanel({ snapshot, onRefresh, busy }: InspectPanelProps) {
               <h3 className="text-xs font-semibold text-[#111827]">
                 {t(`零件详情（${partNames.length}）`, `Parts (${partNames.length})`)}
               </h3>
-              {partNames.map((name) => {
+              {orderedPartNames.map((name) => {
                 const p = parts[name];
                 const feat = snapshot?.featuresByPart?.[name]?.features;
+                const isSelected = selectedPart === name;
+                const parentName = assemblyParents[name] && parts[assemblyParents[name]] ? assemblyParents[name] : null;
+                const directChildrenCount = partNames.filter((k) => assemblyParents[k] === name).length;
                 return (
-                  <div key={name} className="pt-3 border-t border-[#E5E7EB]">
-                    <div className="flex items-baseline justify-between gap-2 mb-3">
-                      <span className="font-mono text-sm font-semibold text-[#111827]">{name}</span>
+                  <div
+                    key={name}
+                    onClick={() => onSelectPart?.(name)}
+                    className={`pt-3 border-t transition-colors cursor-pointer ${
+                      isSelected
+                        ? "border-[#0F766E] bg-[#F0FDFA]/45 -mx-3 px-3 pb-3 rounded-lg border"
+                        : "border-[#E5E7EB]"
+                    }`}
+                  >
+                    <div className="flex items-baseline justify-between gap-2 mb-1">
+                      <span className={`font-mono text-sm font-semibold ${isSelected ? "text-[#0F766E]" : "text-[#111827]"}`}>
+                        {name}
+                      </span>
                       <span
                         className={`text-xs font-medium ${
                           p.watertight ? "text-[#0F766E]" : "text-[#B45309]"
@@ -167,6 +224,21 @@ export function InspectPanel({ snapshot, onRefresh, busy }: InspectPanelProps) {
                         {p.watertight ? t("密封 OK", "Watertight") : t("非流形", "Non-manifold")} · NM={p.non_manifold_edges}
                       </span>
                     </div>
+                    {(parentName || directChildrenCount > 0) && (
+                      <div className="flex items-center gap-2 mb-2 text-[11px] text-[#6B7280] font-mono">
+                        {parentName && (
+                          <span>
+                            {t("上级：", "Parent: ")}
+                            <span className="text-[#374151]">@{parentName}</span>
+                          </span>
+                        )}
+                        {directChildrenCount > 0 && (
+                          <span>
+                            {t(`子零件：${directChildrenCount}`, `Children: ${directChildrenCount}`)}
+                          </span>
+                        )}
+                      </div>
+                    )}
 
                     <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs tabular-nums">
                       <div className="flex justify-between">

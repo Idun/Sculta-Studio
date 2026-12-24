@@ -22,14 +22,14 @@ import {
   AgentTurnHarness,
   HarnessCheckpointStore,
   getHarnessToolMeta,
-} from "./agentHarness";
+} from "./agentHarness.ts";
 import {
   bobEngine,
   registerBobRoutes,
   GEMINI_BOB_TOOLS,
   OPENAI_BOB_TOOLS,
-} from "./bobEngine";
-import type { ModelingEngine } from "./src/types";
+} from "./bobEngine.ts";
+import type { ModelingEngine } from "./src/types.ts";
 
 dotenv.config();
 
@@ -464,19 +464,20 @@ function parseMarkdownSections(md: string): Map<string, string> {
 }
 
 function getSceneSkillExtract(kind: "scene_exterior" | "scene_interior" | "image_guide"): string {
-  const pick = (ids: string[]) =>
+  const pick = (ids: string[], maxLen: number) =>
     ids
       .map((id) => sceneSkillSections.get(id))
       .filter((s): s is string => Boolean(s))
-      .join("\n\n");
+      .join("\n\n")
+      .slice(0, maxLen);
 
   if (kind === "scene_interior") {
-    return pick(["2", "7.6", "8", "12", "13"]);
+    return pick(["7.6", "8"], 2600);
   }
   if (kind === "scene_exterior") {
-    return pick(["2", "3", "4", "5", "7", "8", "12", "13"]);
+    return pick(["3", "4", "8"], 3000);
   }
-  return pick(["2", "13"]);
+  return pick(["2"], 1000);
 }
 
 function countKeywordHits(text: string, patterns: RegExp[]): number {
@@ -504,11 +505,86 @@ const MECHANICAL_KEYWORDS: RegExp[] = [
   /\b(gear|pinion|flange|bolt|nut|thread|bearing|bracket|enclosure|housing|spacer|washer|shaft|coupler|nozzle|mug|cup)\b/i,
 ];
 
+const IMAGE_SUBJECT_LABELS: Record<string, string> = {
+  character: "人物/角色",
+  scene: "场景/空间",
+  object: "物体/产品",
+  architecture: "建筑/室外",
+  interior: "室内/家具",
+  vehicle_mech: "载具/机械",
+};
+
+const IMAGE_SUBJECT_SCULTA_RULES: Record<string, string> = {
+  character:
+    "- **人物/角色**：注重头身比、自然姿态与朝向；拆分为独立命名部件（如 `char_head`、`char_hair`、`char_torso`、`char_arm_l/r`、`char_leg_l/r` 及服饰配饰）；善用圆角/倒角、放样/车削或柔和布尔体量表现有机轮廓，确保双脚稳定落地且不穿模。",
+  scene:
+    "- **场景/空间**：先确立统一地平面与前/中/后景布局关系，所有景物与道具独立命名并赋予合适材质，**严禁**将整场合并为单一网格。",
+  object:
+    "- **物体/产品**：聚焦单个主体比例，准确还原外轮廓、对称性、壁厚/倒角/圆角、镂空及功能接口结构，保持清晰干净的零件层级。",
+  architecture:
+    "- **建筑/室外**：优先使用 `units(\"m\")`，遵循「先总图体量 → 屋顶/檐口/立柱 → 门窗细部与材质」，重复构件用 `def` 宏与列表推导式参数化生成。",
+  interior:
+    "- **室内/家具**：优先使用 `units(\"m\")`，采用可见墙/剖切墙策略避免遮挡内部视角；家具按人体工学尺度与合理间距独立分件命名。",
+  vehicle_mech:
+    "- **载具/机械**：拆解车体/机架、轮轴、传动、支架与外壳组件，保证装配间隙合理并严格保持流形水密（`WT=ok, NM=0`）。",
+};
+
+function parseImageSubjectTypes(message: string): string[] {
+  const headerMatch = message.match(
+    /(?:【参考图主体类型】|\[Reference subject focus\])\s*[:：]\s*([^\n]+)/i
+  );
+  if (!headerMatch || !headerMatch[1]) return [];
+  const raw = headerMatch[1].toLowerCase();
+  const result: string[] = [];
+  if (/人物|角色|character|figure/.test(raw)) result.push("character");
+  if (/室内|家具|interior|furniture/.test(raw)) result.push("interior");
+  if (/建筑|室外|architecture|exterior/.test(raw)) result.push("architecture");
+  if (/场景|空间|scene|space/.test(raw)) result.push("scene");
+  if (/载具|机械|vehicle|mech/.test(raw)) result.push("vehicle_mech");
+  if (/物体|产品|object|product/.test(raw)) result.push("object");
+  return Array.from(new Set(result));
+}
+
+function buildSubjectGuidanceBlock(subjectTypes: string[]): string {
+  if (!subjectTypes || subjectTypes.length === 0) return "";
+  const rules = subjectTypes
+    .map((id) => IMAGE_SUBJECT_SCULTA_RULES[id])
+    .filter((s): s is string => Boolean(s));
+  if (rules.length === 0) return "";
+  const labelText = subjectTypes.map((id) => IMAGE_SUBJECT_LABELS[id] || id).join("、");
+  return `\n\n## 本次参考图主体建模重点（用户勾选：${labelText}）\n> 请在首轮直接调用 \`eval\` 完成建模，禁止只输出文字规划方案。\n${rules.join("\n")}`;
+}
+
 function detectSkillRouting(
   message: string,
   hasImages: boolean,
-  existingPartNames: string[]
+  existingPartNames: string[],
+  subjectTypes: string[] = []
 ): { mode: SkillMode; activeSkills: string[]; label: string } {
+  // Explicit user-selected subject checkboxes take highest priority over keyword heuristics
+  if (subjectTypes.length > 0) {
+    const labelText = subjectTypes.map((id) => IMAGE_SUBJECT_LABELS[id] || id).join("、");
+    if (subjectTypes.includes("interior")) {
+      return {
+        mode: "scene_interior",
+        activeSkills: sceneSkillContent ? ["sculta", "sculta-scene-modeler"] : ["sculta"],
+        label: `室内空间场景（${labelText}）`,
+      };
+    }
+    if (subjectTypes.includes("architecture") || subjectTypes.includes("scene")) {
+      return {
+        mode: "scene_exterior",
+        activeSkills: sceneSkillContent ? ["sculta", "sculta-scene-modeler"] : ["sculta"],
+        label: `场景与建筑建模（${labelText}）`,
+      };
+    }
+    return {
+      mode: "part",
+      activeSkills: ["sculta"],
+      label: `${labelText}参考图建模`,
+    };
+  }
+
   const interiorScore = countKeywordHits(message, INTERIOR_KEYWORDS);
   const exteriorScore = countKeywordHits(message, EXTERIOR_KEYWORDS);
   const mechScore = countKeywordHits(message, MECHANICAL_KEYWORDS);
@@ -995,10 +1071,13 @@ function buildSystemInstruction(
   options?: {
     skillMode: SkillMode;
     hasImages: boolean;
+    assemblyParents?: Record<string, string>;
+    subjectTypes?: string[];
   }
 ): string {
   const skillMode: SkillMode = options?.skillMode || "part";
   const hasImages = Boolean(options?.hasImages);
+  const subjectGuidance = buildSubjectGuidanceBlock(options?.subjectTypes || []);
   const obs = rec.session.inspect();
   const partNames = Object.keys(obs.parts || {});
   const summaryLines = partNames.map((name) => {
@@ -1023,10 +1102,27 @@ ${validTargets
 > **重要约束**：仅对上述 \`@\` 指定的零件执行修改（例如 \`${validTargets[0]} = ${validTargets[0]} | ...\` 或局部重写该零件变量）；**严禁使用 \`replace: true\` 清空整场**，并保持其他未提及零件的名称、位置、材质和几何不变。若需了解目标零件孔径/壁厚/平面信息，可先调用 \`inspect({ part: "${validTargets[0]}" })\`。`
       : "";
 
+  const validHierarchyEntries = Object.entries(options?.assemblyParents || {}).filter(
+    ([child, parent]) =>
+      typeof child === "string" &&
+      typeof parent === "string" &&
+      child !== parent &&
+      Boolean(obs.parts?.[child]) &&
+      Boolean(obs.parts?.[parent])
+  );
+  const hierarchySection =
+    validHierarchyEntries.length > 0
+      ? `\n- 用户编排的装配体父子层级（子零件 -> 父装配体，修改父零件时请留意关联子零件）:\n${validHierarchyEntries
+          .slice(0, 60)
+          .map(([child, parent]) => `  - ${parent} ↳ ${child}`)
+          .join("\n")}`
+      : "";
+
   const assetNames = Array.from(rec.assets.keys());
+  const MAX_CODE_PREVIEW = 16000;
   const codePreview = rec.code
-    ? rec.code.length > 4000
-      ? `${rec.code.slice(0, 4000)}\n# ... (脚本过长已截断)`
+    ? rec.code.length > MAX_CODE_PREVIEW
+      ? `${rec.code.slice(0, MAX_CODE_PREVIEW)}\n# ... (脚本共 ${rec.code.length} 字符，已截断；请勿使用 replace: true 覆盖整场，增量修改请用 replace: false 或先调用 inspect({ code: true }))`
       : rec.code
     : "# 空";
 
@@ -1043,45 +1139,39 @@ ${getSceneSkillExtract("scene_interior")}`;
 
 ${getSceneSkillExtract("scene_exterior")}`;
     } else if (hasImages) {
-      sceneSkillSection = `\n\n## 联动提示：参考图分析（来自 sculta-scene-modeler）
-若参考图实际呈现的是**室内房间/家具布局**，请在建模前先调用 \`inspect({ skill: "scene_interior" })\` 读取完整室内规范；若呈现的是**建筑群/园区/街区/地形场景**，请先调用 \`inspect({ skill: "scene_exterior" })\` 读取完整场景规划规范；若为机械零件/单个产品道具，则直接使用 \`sculta\` 规范建模即可。
-
-${getSceneSkillExtract("image_guide")}`;
+      sceneSkillSection = `\n\n## 参考图建模提示\n直接根据参考图轮廓、比例与分件在首轮调用 \`eval\` 构建完整模型；**不要**先空跑 \`inspect({ skill })\` 拖慢速度，仅在 \`eval\` 报错或需要高级语法时按需查阅。`;
     }
   }
 
   const dualSkillMatrix = `## 双 Skill 协同分工
-当前工作台同时挂载两个 Skill，分工明确、按需联动：
-1. **\`sculta\`（内核语法与工程制造 · 始终生效）**：负责 \`Sculta-Pipe\` 精确语法、机械零件（齿轮/法兰/螺栓/外壳/杯体等）、布尔/倒角/抽壳/阵列操作、PBR 材质参数、严格流形校验（\`WT=ok, NM=0\`）与导出格式。**最终语法与工具 schema 一律以 \`sculta\` 核心参考为准。**
-2. **\`sculta-scene-modeler\`（三维场景规划与空间精修 · 场景按需联动）**：负责建筑群、村落、园区、街区、地形、室内房间与多部件场景的规格拆解、先总图后单体规划、可视墙策略、家具拆件与人体尺度、参考图可见/推断/估算区分、bbox 空间关系验收。
-- **本次任务路由**：\`${skillMode}\`${skillMode === "part" ? "（如需场景规范，可随时调用 `inspect({ skill: \"scene_interior\" | \"scene_exterior\" })` 按需加载）" : "（已自动注入对应场景规范）"}`;
+当前工作台挂载 \`sculta\`（内核语法与严格流形校验）与 \`sculta-scene-modeler\`（场景空间规划 · 按需自动注入）。
+- **本次任务路由**：\`${skillMode}\``;
 
   return `你是 Sculta 3D CAD 与三维场景建模专家（\`wrong-nebula/sculta\` v${scultaPackageVersion}，纯 Rust WASM 内核）。
 
 ${dualSkillMatrix}
 
-## 工作准则
+## 工作准则（速度与质量优先）
 1. 用简体中文简洁回复，保留 \`Sculta-Pipe\`/\`GLB\`/\`STEP\`/\`3MF\`/\`STL\`/\`WT\`/\`NM\` 术语。
-2. 创建/修改/检查模型时直接调用工具，不要只在文本中猜测。
-3. **节省调用轮次**：机械零件尽量合并为 **1 次 \`eval\`**；复杂多部件场景可分 2–3 个清晰逻辑阶段（场地/骨架 → 主体/主要家具 → 细节/材质），完成后用 \`inspect({ lint: true })\` 验收。新建全新模型传 \`eval({ code, replace: true })\`；增量修改传 \`replace: false\`。
+2. **首轮直接调用 \`eval\` 建模**：禁止只输出文字规划方案而不调用工具，也不要在未报错前先调用 \`inspect\` 拖慢轮次。
+3. **节省调用轮次**：机械零件尽量合并为 **1 次 \`eval\`**；复杂多部件场景尽量在 **1–2 次 \`eval\`** 内一次写全主结构与材质。新建全新模型传 \`eval({ code, replace: true })\`；增量修改传 \`replace: false\`。
 4. 临时刀具/辅助体用 \`_\` 前缀命名；保持 \`strict: true\`（\`WT=ok, NM=0\`）。若报错或触发 \`SCULTA_BOOLEAN_APPROXIMATE\`，定位并修正后重跑。
 5. 贯穿孔的切削体要高于目标实体；\`add()\` 拼接处预留 ~0.02 重叠；外壳先 \`bevel(vertical, w)\` 再 \`shell(t)\`；多孔优先用 \`cut(cyl(...), at=[...])\` 批处理。
-6. 多部件场景**不要**用 \`add()\` 把所有独立物件合并成一个大网格，保持各自稳定命名与材质（如 \`room_floor\` / \`house_a01\` / \`road_main\`），以便右侧视口选中和完整场景导出。
-7. 若会话中已载入外部资产（\`load("文件名.glb")\`），可直接用管道对其编辑（如 \`cut\`/\`add\`/\`move\`/\`rot\`/\`scale\`/\`mat\`），保留 \`load("...")\` 调用即可。
-8. 参考图/草图先分析轮廓、比例、特征与材质再建模，区分**可见内容、合理推断补全与尺寸估算**。
-9. 如需 \`deform\`/\`curves\`/\`uv\`/\`remesh\`/\`scene\` 高级语法，按需调用 \`inspect({ topic })\`；如需切换/补充场景规范，按需调用 \`inspect({ skill })\`。
-10. **动画规则（严格按需启用）**：仅当用户**明确要求**动画、运动、旋转、往复、开合、拆解、装配、转台展示或悬浮效果时，才在模型 \`eval\` 完成后调用 \`set_animation\` 工具挂载动画（具体部件运动如扇叶旋转、翻盖开合、抽屉滑出请优先使用 \`mode: "custom"\` 并传入精确的 \`tracks\` 关键帧与零件名）；普通静态建模请求**严禁**调用 \`set_animation\`。若用户要求移除动画，调用 \`set_animation({ enabled: false })\`。${targetSection}
+6. 多部件场景**不要**用 \`add()\` 把所有独立物件合并成一个大网格，保持各自稳定命名与材质（如 \`room_floor\` / \`house_a01\` / \`road_main\`）。
+7. 若会话中已载入外部资产（\`load("文件名.glb")\`），可直接用管道对其编辑并保留 \`load("...")\`。
+8. 参考图/草图先快速判断轮廓、比例、特征与材质并直接用 \`eval\` 还原。
+9. **动画规则（严格按需启用）**：仅当用户**明确要求**动画、运动、旋转、往复、开合、拆解或转台展示时才调用 \`set_animation\`；普通静态建模请求**严禁**调用。${targetSection}
 
 ## 当前场景
 - 单位: \`${rec.unit}\` | 零件 (${partNames.length}):
-${summaryLines.length > 0 ? summaryLines.join("\n") : "- (空场景)"}${assetNames.length > 0 ? `\n- 已载入资产（可用 \`load("...")\` 读取编辑）: ${assetNames.map((n) => `\`${n}\``).join(", ")}` : ""}
+${summaryLines.length > 0 ? summaryLines.join("\n") : "- (空场景)"}${hierarchySection}${assetNames.length > 0 ? `\n- 已载入资产（可用 \`load("...")\` 读取编辑）: ${assetNames.map((n) => `\`${n}\``).join(", ")}` : ""}
 - 当前脚本:
 \`\`\`sculta
 ${codePreview}
 \`\`\`
 
 ## Sculta-Pipe 核心参考（最终语法依据）
-${specText}${sceneSkillSection}`;
+${specText}${sceneSkillSection}${subjectGuidance}`;
 }
 
 const SCULTA_TOOLS = [
@@ -1137,6 +1227,10 @@ const SCULTA_TOOLS = [
           type: "string",
           description:
             "按需加载双 Skill 文档或场景规范：scene_exterior（建筑群/室外场地）| scene_interior（室内房间/家具布局）| sculta-scene-modeler（完整场景 Skill）| sculta（内核 Skill）。",
+        },
+        code: {
+          type: "boolean",
+          description: "可选：为 true 时返回当前场景完整 Sculta-Pipe 脚本，避免长脚本被截断时误改。",
         },
       },
     },
@@ -1425,6 +1519,15 @@ const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+
 const UPDATE_CHECK_CACHE_MS = 30_000;
 
 let scultaUpdating = false;
+let scultaUpdatePromise: Promise<{
+  ok: true;
+  updated: boolean;
+  previousVersion: string;
+  currentVersion: string;
+  latestVersion: string;
+  restoredSessions?: number;
+  message: string;
+}> | null = null;
 let cachedUpdateCheck: {
   latestVersion: string;
   checkedAt: number;
@@ -1443,6 +1546,137 @@ function readInstalledScultaVersion(): string {
     }
   }
   return scultaPackageVersion;
+}
+
+function readDeclaredScultaVersion(): string {
+  const rootPkgPath = path.join(__dirname, "package.json");
+  if (!fs.existsSync(rootPkgPath)) return "";
+  try {
+    const pkg = JSON.parse(fs.readFileSync(rootPkgPath, "utf8")) as {
+      dependencies?: Record<string, unknown>;
+    };
+    const spec = typeof pkg.dependencies?.["sculta-3d"] === "string"
+      ? pkg.dependencies["sculta-3d"].trim()
+      : "";
+    const normalized = spec.replace(/^[~^=v]+/, "").trim();
+    return SEMVER_RE.test(normalized) ? normalized : "";
+  } catch {
+    return "";
+  }
+}
+
+function readLockedScultaVersion(): string {
+  const bunLockPath = path.join(__dirname, "bun.lock");
+  if (fs.existsSync(bunLockPath)) {
+    try {
+      const content = fs.readFileSync(bunLockPath, "utf8");
+      const match = content.match(/"sculta-3d"\s*:\s*\[\s*"sculta-3d@([^"]+)"/);
+      const ver = match?.[1]?.trim() || "";
+      if (SEMVER_RE.test(ver)) return ver;
+    } catch {
+      // Ignore parse errors
+    }
+  }
+  const npmLockPath = path.join(__dirname, "package-lock.json");
+  if (fs.existsSync(npmLockPath)) {
+    try {
+      const lock = JSON.parse(fs.readFileSync(npmLockPath, "utf8")) as {
+        packages?: Record<string, { version?: unknown }>;
+        dependencies?: Record<string, { version?: unknown }>;
+      };
+      const raw =
+        typeof lock.packages?.["node_modules/sculta-3d"]?.version === "string"
+          ? lock.packages["node_modules/sculta-3d"].version
+          : typeof lock.dependencies?.["sculta-3d"]?.version === "string"
+            ? lock.dependencies["sculta-3d"].version
+            : "";
+      const ver = raw.trim();
+      if (SEMVER_RE.test(ver)) return ver;
+    } catch {
+      // Ignore parse errors
+    }
+  }
+  return "";
+}
+
+function writeDeclaredScultaVersionExact(targetVersion: string): boolean {
+  if (!SEMVER_RE.test(targetVersion)) return false;
+  const rootPkgPath = path.join(__dirname, "package.json");
+  if (!fs.existsSync(rootPkgPath)) return false;
+  try {
+    const raw = fs.readFileSync(rootPkgPath, "utf8");
+    const pkg = JSON.parse(raw) as {
+      dependencies?: Record<string, string>;
+    };
+    if (!pkg.dependencies || typeof pkg.dependencies !== "object") return false;
+    if (pkg.dependencies["sculta-3d"] === targetVersion) return true;
+    pkg.dependencies["sculta-3d"] = targetVersion;
+    fs.writeFileSync(rootPkgPath, JSON.stringify(pkg, null, 2) + "\n", "utf8");
+    return true;
+  } catch (err) {
+    console.warn("[sculta] Failed to pin package.json version:", getErrorMessage(err));
+    return false;
+  }
+}
+
+async function installScultaExactVersion(targetVersion: string): Promise<{
+  pkgManager: "bun" | "npm";
+  lockSynced: boolean;
+}> {
+  if (!SEMVER_RE.test(targetVersion)) {
+    throw new Error(`无效的 Sculta 版本号：${targetVersion}`);
+  }
+  const hasBunLock =
+    fs.existsSync(path.join(__dirname, "bun.lock")) ||
+    fs.existsSync(path.join(__dirname, "bun.lockb"));
+  if (hasBunLock) {
+    try {
+      await execFileAsync(
+        "bun",
+        ["add", "--exact", `sculta-3d@${targetVersion}`],
+        {
+          cwd: __dirname,
+          shell: false,
+          timeout: 120_000,
+          maxBuffer: 2 * 1024 * 1024,
+        }
+      );
+      writeDeclaredScultaVersionExact(targetVersion);
+      const locked = readLockedScultaVersion();
+      return {
+        pkgManager: "bun",
+        lockSynced: !locked || locked === targetVersion,
+      };
+    } catch (err) {
+      console.warn(
+        `[sculta] bun add --exact sculta-3d@${targetVersion} failed, falling back to npm:`,
+        getErrorMessage(err)
+      );
+    }
+  }
+
+  const npmBin = process.platform === "win32" ? "npm.cmd" : "npm";
+  await execFileAsync(
+    npmBin,
+    ["install", `sculta-3d@${targetVersion}`, "--save-exact", "--no-audit", "--no-fund", "--prefer-online"],
+    {
+      cwd: __dirname,
+      shell: false,
+      timeout: 120_000,
+      maxBuffer: 2 * 1024 * 1024,
+    }
+  );
+  writeDeclaredScultaVersionExact(targetVersion);
+  const locked = readLockedScultaVersion();
+  if (hasBunLock && locked && locked !== targetVersion) {
+    console.warn(
+      `[sculta] npm updated sculta-3d to ${targetVersion}, but bun.lock still pins ${locked}`
+    );
+  }
+  return {
+    pkgManager: "npm",
+    lockSynced: !hasBunLock || locked === targetVersion,
+  };
 }
 
 function compareSemver(a: string, b: string): number {
@@ -1520,9 +1754,8 @@ function syncInstalledScultaSkill() {
   const targetSkill = path.join(targetDir, "SKILL.md");
   if (!fs.existsSync(sourceSkill)) return;
   try {
-    if (fs.existsSync(targetDir)) {
-      fs.copyFileSync(sourceSkill, targetSkill);
-    }
+    fs.mkdirSync(targetDir, { recursive: true });
+    fs.copyFileSync(sourceSkill, targetSkill);
   } catch {
     // Non-fatal; loadSkillFile will still read the newest available skill copy
   }
@@ -1626,43 +1859,63 @@ app.get("/api/sculta/update/check", async (req: Request, res: Response) => {
   }
 });
 
-app.post("/api/sculta/update", async (_req: Request, res: Response) => {
-  if (scultaUpdating) {
-    res.status(409).json({
-      ok: false,
-      error: "Sculta 正在更新中，请稍候完成后再试。",
-      currentVersion: readInstalledScultaVersion(),
-    });
-    return;
+async function performScultaUpdate(options?: { minVersion?: string; forceSyncLock?: boolean }) {
+  if (scultaUpdatePromise) {
+    return scultaUpdatePromise;
   }
 
   scultaUpdating = true;
-  const previousVersion = readInstalledScultaVersion();
-  try {
+  const job = (async () => {
+    const previousVersion = readInstalledScultaVersion();
+    const declaredBefore = readDeclaredScultaVersion();
+    const lockedBefore = readLockedScultaVersion();
+    const minVer =
+      typeof options?.minVersion === "string"
+        ? options.minVersion.trim().replace(/^v/i, "")
+        : "";
+    const manifestInSync =
+      declaredBefore === previousVersion &&
+      (!lockedBefore || lockedBefore === previousVersion);
+    if (
+      !options?.forceSyncLock &&
+      manifestInSync &&
+      minVer &&
+      SEMVER_RE.test(minVer) &&
+      compareSemver(previousVersion, minVer) >= 0
+    ) {
+      return {
+        ok: true as const,
+        updated: false,
+        previousVersion,
+        currentVersion: previousVersion,
+        latestVersion: cachedUpdateCheck?.latestVersion || previousVersion,
+        message: `当前 Sculta 版本已满足要求（v${previousVersion}）`,
+      };
+    }
+
     const check = await fetchLatestScultaVersion(true);
-    if (!check.updateAvailable) {
-      res.json({
-        ok: true,
+    const targetVersion =
+      minVer && SEMVER_RE.test(minVer) && compareSemver(minVer, check.latestVersion) > 0
+        ? minVer
+        : check.latestVersion;
+    const needsSync =
+      check.updateAvailable ||
+      compareSemver(targetVersion, previousVersion) > 0 ||
+      declaredBefore !== previousVersion ||
+      (Boolean(lockedBefore) && lockedBefore !== previousVersion) ||
+      Boolean(options?.forceSyncLock);
+    if (!needsSync) {
+      return {
+        ok: true as const,
         updated: false,
         previousVersion,
         currentVersion: check.currentVersion,
         latestVersion: check.latestVersion,
         message: `当前已是最新版本 v${check.currentVersion}`,
-      });
-      return;
+      };
     }
 
-    const npmBin = process.platform === "win32" ? "npm.cmd" : "npm";
-    await execFileAsync(
-      npmBin,
-      ["install", "sculta-3d@latest", "--no-audit", "--no-fund", "--prefer-online"],
-      {
-        cwd: __dirname,
-        shell: false,
-        timeout: 120_000,
-        maxBuffer: 2 * 1024 * 1024,
-      }
-    );
+    const installResult = await installScultaExactVersion(targetVersion);
 
     const newVersion = readInstalledScultaVersion();
     syncInstalledScultaSkill();
@@ -1675,18 +1928,40 @@ app.post("/api/sculta/update", async (_req: Request, res: Response) => {
 
     const restoredSessions = await hotReloadScultaEngine();
     const actuallyUpdated = compareSemver(newVersion, previousVersion) > 0;
+    const syncNote =
+      installResult.pkgManager === "bun" && installResult.lockSynced
+        ? "已同步 package.json 与 bun.lock"
+        : installResult.pkgManager === "npm" && installResult.lockSynced
+          ? "已写入 package.json"
+          : "已写入 package.json（锁文件待同步）";
 
-    res.json({
-      ok: true,
+    return {
+      ok: true as const,
       updated: actuallyUpdated,
       previousVersion,
       currentVersion: newVersion,
       latestVersion: check.latestVersion,
       restoredSessions,
       message: actuallyUpdated
-        ? `Sculta 已更新至 v${newVersion}（原 v${previousVersion}）并已热重载引擎。`
-        : `已完成检查，当前版本为 v${newVersion}。`,
-    });
+        ? `Sculta 已更新至 v${newVersion}（原 v${previousVersion}，${syncNote}）并已热重载引擎。`
+        : `Sculta 已保持 v${newVersion}（${syncNote}）。`,
+    };
+  })();
+
+  scultaUpdatePromise = job;
+  try {
+    return await job;
+  } finally {
+    scultaUpdating = false;
+    scultaUpdatePromise = null;
+  }
+}
+
+app.post("/api/sculta/update", async (_req: Request, res: Response) => {
+  const previousVersion = readInstalledScultaVersion();
+  try {
+    const result = await performScultaUpdate();
+    res.json(result);
   } catch (err) {
     const msg =
       err instanceof Error && err.name === "AbortError"
@@ -1698,8 +1973,26 @@ app.post("/api/sculta/update", async (_req: Request, res: Response) => {
       currentVersion: readInstalledScultaVersion(),
       error: `自动更新 Sculta 失败：${msg.slice(0, 260)}`,
     });
-  } finally {
-    scultaUpdating = false;
+  }
+});
+
+app.post("/api/sculta/update/ensure", async (req: Request, res: Response) => {
+  const previousVersion = readInstalledScultaVersion();
+  try {
+    const minVersion = typeof req.body?.minVersion === "string" ? req.body.minVersion : undefined;
+    const result = await performScultaUpdate({ minVersion });
+    res.json(result);
+  } catch (err) {
+    const msg =
+      err instanceof Error && err.name === "AbortError"
+        ? "访问 npm 仓库超时，未能恢复 Sculta 版本。"
+        : getErrorMessage(err);
+    res.status(500).json({
+      ok: false,
+      previousVersion,
+      currentVersion: readInstalledScultaVersion(),
+      error: `自动恢复 Sculta 失败：${msg.slice(0, 260)}`,
+    });
   }
 });
 
@@ -2872,14 +3165,24 @@ async function handleAgentChatRequest(req: Request, res: Response, streamMode: b
       mentionedSet.add(req.body.selectedPart);
     }
     const targetParts = Array.from(mentionedSet);
+    const subjectTypes = parseImageSubjectTypes(effectiveMessage);
     const skillRouting = detectSkillRouting(
       effectiveMessage,
       validImages.length > 0,
-      Array.from(knownPartSet)
+      Array.from(knownPartSet),
+      subjectTypes
     );
+    const assemblyParentsRaw =
+      req.body?.assemblyParents &&
+      typeof req.body.assemblyParents === "object" &&
+      !Array.isArray(req.body.assemblyParents)
+        ? (req.body.assemblyParents as Record<string, string>)
+        : undefined;
     const systemInstruction = buildSystemInstruction(rec, specText, targetParts, {
       skillMode: skillRouting.mode,
       hasImages: validImages.length > 0,
+      assemblyParents: assemblyParentsRaw,
+      subjectTypes,
     });
 
     const historyItems = (historyRaw as Array<{ role?: unknown; text?: unknown }>)
@@ -3065,6 +3368,14 @@ async function handleAgentChatRequest(req: Request, res: Response, streamMode: b
               findings: report.findings,
               contacts: report.contacts,
               text: report.text,
+            };
+          } else if (rawArgs.code === true) {
+            resultObj = {
+              ok: true,
+              code: rec.code.slice(0, 24000),
+              codeLength: rec.code.length,
+              truncated: rec.code.length > 24000,
+              parts: Object.keys(rec.session.inspect().parts || {}),
             };
           } else {
             const obs = rec.session.inspect();
@@ -3523,7 +3834,7 @@ async function handleAgentChatRequest(req: Request, res: Response, streamMode: b
             stage: "thinking",
             text:
               turn === 0
-                ? `第 ${turnInfo.turn}/${turnInfo.maxTurns} 轮 · 正在思考方案（${modeHint} · ${activeModel}${activeThinkingLevel === "medium" ? " · 中思考" : " · 低思考"}）...`
+                ? `第 ${turnInfo.turn}/${turnInfo.maxTurns} 轮 · 正在思考方案（${modeHint} · ${activeModel}${activeThinkingLevel === "medium" ? " · 中思考" : activeThinkingLevel === "minimal" ? " · 极低思考" : " · 低思考"}）...`
                 : `第 ${turnInfo.turn}/${turnInfo.maxTurns} 轮 · 正在验证并完善几何结构...`,
             turn: turnInfo.turn,
             maxTurns: turnInfo.maxTurns,
@@ -3793,6 +4104,7 @@ async function handleBobAgentChatRequest(req: Request, res: Response, streamMode
 
   let activeModel = DEFAULT_MODEL;
   let activeThinkingLevel: "low" | "medium" | "minimal" | undefined = DEFAULT_THINKING_LEVEL;
+  let fallbackUsed = false;
   let isCustomProviderRequest = false;
   const toolTrace: ToolTraceEntry[] = [];
 
@@ -3896,12 +4208,37 @@ async function handleBobAgentChatRequest(req: Request, res: Response, streamMode
 
     const aiClient = customConfig ? null : getAiClient();
     const specText = await bobEngine.getSpec().catch(() => "");
-    const systemInstruction = bobEngine.buildSystemInstruction(rec, specText, validImages.length > 0);
     const effectiveMessage =
       message ||
       (validImages.length === 1
         ? "请分析这张参考图片，并使用 Bob-Pipe 构建对应的 3D 模型。"
         : `请综合分析这 ${validImages.length} 张参考图片，并使用 Bob-Pipe 构建对应的 3D 模型。`);
+    const knownBobPartSet = new Set(Object.keys(rec.observation.parts || {}));
+    const bobMentionedSet = new Set<string>();
+    for (const m of effectiveMessage.matchAll(/@([a-zA-Z0-9_]+)/g)) {
+      if (m[1] && knownBobPartSet.has(m[1])) bobMentionedSet.add(m[1]);
+    }
+    if (Array.isArray(req.body?.targetParts)) {
+      for (const name of req.body.targetParts) {
+        if (typeof name === "string" && knownBobPartSet.has(name)) bobMentionedSet.add(name);
+      }
+    }
+    if (
+      bobMentionedSet.size === 0 &&
+      typeof req.body?.selectedPart === "string" &&
+      knownBobPartSet.has(req.body.selectedPart)
+    ) {
+      bobMentionedSet.add(req.body.selectedPart);
+    }
+    const targetParts = Array.from(bobMentionedSet);
+    const bobSubjectTypes = parseImageSubjectTypes(effectiveMessage);
+    const systemInstruction = bobEngine.buildSystemInstruction(
+      rec,
+      specText,
+      validImages.length > 0,
+      targetParts,
+      bobSubjectTypes
+    );
 
     const historyRaw = Array.isArray(req.body?.history) ? (req.body.history as unknown[]) : [];
     const historyItems = historyRaw
@@ -4098,6 +4435,30 @@ async function handleBobAgentChatRequest(req: Request, res: Response, streamMode
       let nextInput: unknown = initialInput;
       let accumulatedSteps: unknown[] = [];
 
+      const makeBobRequest = async (
+        targetModel: string,
+        payload: unknown,
+        chainId: string | undefined,
+        thinking?: "low" | "medium" | "minimal"
+      ) => {
+        const result = await aiClient.interactions.create(
+          {
+            model: targetModel,
+            ...(chainId ? { previous_interaction_id: chainId } : {}),
+            system_instruction: systemInstruction,
+            input: payload as Parameters<typeof aiClient.interactions.create>[0]["input"],
+            tools: GEMINI_BOB_TOOLS,
+            ...(thinking ? { generation_config: { thinking_level: thinking } } : {}),
+          },
+          { signal: abortController.signal }
+        );
+        recordModelSuccess(targetModel, result);
+        if (streamMode && !res.writableEnded && !res.destroyed) {
+          writeSseEvent(res, "quota", { quota: getModelQuotaSnapshot() });
+        }
+        return result;
+      };
+
       for (let turn = 0; turn < harness.maxTurns; turn += 1) {
         const turnInfo = harness.enterTurn(turn);
         if (isAborted()) break;
@@ -4110,17 +4471,50 @@ async function handleBobAgentChatRequest(req: Request, res: Response, streamMode
             model: activeModel,
           });
         }
-        const interaction = await aiClient.interactions.create({
-          model: activeModel,
-          ...(previousInteractionId ? { previous_interaction_id: previousInteractionId } : {}),
-          system_instruction: systemInstruction,
-          input: nextInput as Parameters<typeof aiClient.interactions.create>[0]["input"],
-          tools: GEMINI_BOB_TOOLS,
-          ...(activeThinkingLevel
-            ? { generation_config: { thinking_level: activeThinkingLevel } }
-            : {}),
-        });
-        recordModelSuccess(activeModel, interaction);
+        const prevBobModel = activeModel;
+        let interaction;
+        const canBobFallback =
+          !(activeModel === FALLBACK_MODEL && activeThinkingLevel === FALLBACK_THINKING_LEVEL);
+        try {
+          interaction = await makeBobRequest(
+            activeModel,
+            nextInput,
+            previousInteractionId,
+            activeThinkingLevel
+          );
+        } catch (bobErr) {
+          if (isAbortError(bobErr) || isAborted()) throw bobErr;
+          if (
+            canBobFallback &&
+            (isTransientError(bobErr) || isQuotaOrRateError(bobErr))
+          ) {
+            if (streamMode) {
+              writeSseEvent(res, "status", {
+                stage: "thinking",
+                text: `${activeModel} ${isTransientError(bobErr) ? "当前上游繁忙 (503)" : "当前档位限流"}，已自动切换为 gemini-helium 低思考重试...`,
+                turn: turnInfo.turn,
+                maxTurns: turnInfo.maxTurns,
+                model: FALLBACK_MODEL,
+              });
+            }
+            await abortableSleep(600, abortController.signal);
+            activeModel = FALLBACK_MODEL;
+            activeThinkingLevel = FALLBACK_THINKING_LEVEL;
+            fallbackUsed = true;
+            const replayPayload = accumulatedSteps.length > 0 ? accumulatedSteps : nextInput;
+            interaction = await makeBobRequest(
+              activeModel,
+              replayPayload,
+              undefined,
+              activeThinkingLevel
+            );
+          } else {
+            throw bobErr;
+          }
+        }
+        if (prevBobModel !== activeModel) {
+          previousInteractionId = undefined;
+        }
 
         const steps = Array.isArray(interaction.steps) ? interaction.steps : [];
         const fnCalls = steps.filter(
@@ -4147,7 +4541,7 @@ async function handleBobAgentChatRequest(req: Request, res: Response, streamMode
             turnInfo
           );
           const serialized = JSON.stringify(resultObj);
-          const maxLen = call.name === "bob_spec" ? 12000 : 2800;
+          const maxLen = call.name === "bob_spec" || call.name === "bob_inspect" ? 16000 : 2800;
           resultSteps.push({
             type: "function_result",
             call_id: call.id,
@@ -4181,7 +4575,7 @@ async function handleBobAgentChatRequest(req: Request, res: Response, streamMode
       reply: finalReply || (anySceneUpdated ? "已使用 Bob 引擎完成建模并更新视口。" : "Bob 引擎已完成响应。"),
       engine: "bob" as const,
       model: activeModel,
-      fallbackUsed: false,
+      fallbackUsed,
       elapsedMs: Date.now() - startAll,
       toolTrace,
       harness: {
@@ -4320,6 +4714,26 @@ getEngine()
 
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`[sculta-studio] Listening on http://0.0.0.0:${PORT} (default model: ${DEFAULT_MODEL})`);
+  const declaredSculta = readDeclaredScultaVersion();
+  const lockedSculta = readLockedScultaVersion();
+  const installedSculta = readInstalledScultaVersion();
+  const desiredSculta = [declaredSculta, lockedSculta, installedSculta]
+    .filter((v) => Boolean(v && SEMVER_RE.test(v)))
+    .sort((a, b) => compareSemver(b, a))[0] || "";
+  const scultaOutOfSync =
+    Boolean(desiredSculta) &&
+    (compareSemver(desiredSculta, installedSculta) > 0 ||
+      declaredSculta !== desiredSculta ||
+      (Boolean(lockedSculta) && lockedSculta !== desiredSculta));
+  if (scultaOutOfSync) {
+    console.log(
+      `[sculta] Version mismatch (installed=${installedSculta}, package.json=${declaredSculta || "none"}, lock=${lockedSculta || "none"}); reconciling to ${desiredSculta}...`
+    );
+    void performScultaUpdate({ minVersion: desiredSculta, forceSyncLock: true }).catch((err) => {
+      console.warn("[sculta] Background reconciliation failed:", getErrorMessage(err));
+    });
+  }
+  bobEngine.reconcileOnStartup();
   // Keep crypto imported so randomUUID helper is available if needed later
   void crypto.randomUUID;
 });

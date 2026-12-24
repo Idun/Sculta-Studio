@@ -17,6 +17,7 @@ interface OrientationGizmoProps {
   controlsRef: { current: OrbitControls | null };
   hasModel: boolean;
   onSelectView: (view: GizmoViewId) => void;
+  onActiveViewChange?: (view: GizmoViewId | null) => void;
   className?: string;
 }
 
@@ -245,12 +246,16 @@ export function OrientationGizmo({
   controlsRef,
   hasModel,
   onSelectView,
+  onActiveViewChange,
   className = "",
 }: OrientationGizmoProps) {
   const { isEn, t } = useI18n();
   const isEnRef = useRef(isEn);
   isEnRef.current = isEn;
+  const onActiveViewChangeRef = useRef(onActiveViewChange);
+  onActiveViewChangeRef.current = onActiveViewChange;
   const [activeView, setActiveView] = useState<GizmoViewId | null>("iso");
+  const [isDraggingGizmo, setIsDraggingGizmo] = useState(false);
 
   const hoveredKeyRef = useRef<string | null>(null);
   const backAxisSlotsRef = useRef<AxisSlotRefs[]>(AXIS_SLOT_INDICES.map(createEmptyAxisSlot));
@@ -405,6 +410,7 @@ export function OrientationGizmo({
           if (matched !== activeViewRef.current) {
             activeViewRef.current = matched;
             setActiveView(matched);
+            onActiveViewChangeRef.current?.(matched);
           }
         }
       }
@@ -526,6 +532,7 @@ export function OrientationGizmo({
     e.stopPropagation();
     const pendingView = resolveViewFromTarget(e.target);
     e.currentTarget.setPointerCapture?.(e.pointerId);
+    setIsDraggingGizmo(true);
     dragStateRef.current = {
       pointerId: e.pointerId,
       startX: e.clientX,
@@ -576,6 +583,7 @@ export function OrientationGizmo({
     const drag = dragStateRef.current;
     if (!drag || drag.pointerId !== e.pointerId) return;
     dragStateRef.current = null;
+    setIsDraggingGizmo(false);
     e.currentTarget.releasePointerCapture?.(e.pointerId);
 
     if (!drag.moved && drag.pendingView) {
@@ -642,8 +650,14 @@ export function OrientationGizmo({
 
   return (
     <div
-      className={`pointer-events-auto flex flex-col items-center p-1.5 bg-white/82 hover:bg-white/95 backdrop-blur-sm border border-[#DCE0E6] rounded-xl shadow-xs transition-colors select-none ${
-        hasModel ? "opacity-100" : "opacity-85"
+      className={`pointer-events-auto flex flex-col items-center p-1.5 bg-white/82 hover:bg-white/95 backdrop-blur-sm border border-[#DCE0E6] rounded-xl shadow-xs transition-[opacity,background-color] duration-200 select-none ${
+        isDraggingGizmo
+          ? hasModel
+            ? "opacity-100"
+            : "opacity-85"
+          : hasModel
+            ? "opacity-40 hover:opacity-100"
+            : "opacity-35 hover:opacity-85"
       } ${className}`}
       aria-label={t("三维坐标轴方位指示器", "3D orientation gizmo")}
     >

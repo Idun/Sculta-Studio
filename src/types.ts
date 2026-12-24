@@ -226,7 +226,7 @@ export interface SkillInfo {
   collaborationRules?: SkillCollaborationRule[];
 }
 
-export type ActiveTab = "chat" | "code" | "inspect" | "skill";
+export type ActiveTab = "image" | "chat" | "code" | "inspect" | "skill";
 export type ViewportMode = "3d" | "png" | "svg";
 export type RenderView = "quad" | "iso" | "front" | "back" | "left" | "right" | "top";
 
@@ -338,6 +338,7 @@ export interface BobUpdateCheckResult {
   currentVersion: string;
   latestVersion: string | null;
   updateAvailable: boolean;
+  updating?: boolean;
   releaseUrl?: string;
   publishedAt?: string;
   error?: string;

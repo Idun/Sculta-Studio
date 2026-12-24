@@ -111,6 +111,14 @@ export function rollbackBobCheckpoint(
   });
 }
 
+export function fetchBobVersion(): Promise<{
+  installed: boolean;
+  version: string;
+  state: string;
+}> {
+  return bobFetch("/api/bob/version");
+}
+
 export function checkBobUpdate(force = false): Promise<BobUpdateCheckResult> {
   const qs = force ? "?force=1" : "";
   return bobFetch<BobUpdateCheckResult>(`/api/bob/update/check${qs}`);
@@ -119,6 +127,13 @@ export function checkBobUpdate(force = false): Promise<BobUpdateCheckResult> {
 export function runBobUpdate(): Promise<BobUpdateResult> {
   return bobFetch<BobUpdateResult>("/api/bob/update", {
     method: "POST",
+  });
+}
+
+export function ensureBobUpdate(minVersion?: string): Promise<BobUpdateResult> {
+  return bobFetch<BobUpdateResult>("/api/bob/update/ensure", {
+    method: "POST",
+    body: JSON.stringify(minVersion ? { minVersion } : {}),
   });
 }
 
@@ -201,6 +216,8 @@ export async function streamBobAgentMessage(
     model: string;
     thinkingLevel?: "low" | "medium" | "minimal";
     strict: boolean;
+    selectedPart?: string | null;
+    targetParts?: string[];
     customProvider?: {
       provider: string;
       baseUrl: string;

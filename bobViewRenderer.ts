@@ -1,5 +1,5 @@
 import zlib from "node:zlib";
-import type { BobObservation } from "./src/types";
+import type { BobObservation } from "./src/types.ts";
 
 export type BobViewName = "quad" | "iso" | "front" | "back" | "left" | "right" | "top";
 

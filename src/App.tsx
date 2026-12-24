@@ -9,7 +9,9 @@ import { BobUpdateButton } from "./components/BobUpdateButton";
 import { CodePanel } from "./components/CodePanel";
 import { EngineSwitcher } from "./components/EngineSwitcher";
 import { ExportMenu } from "./components/ExportMenu";
+import { ImageModelingPanel, type ImageRunOutcome } from "./components/ImageModelingPanel";
 import { InspectPanel } from "./components/InspectPanel";
+import { ModelLibraryPanel } from "./components/ModelLibraryPanel";
 import {
   computeModelingProgressPercent,
   normalizeProgressStage,
@@ -60,6 +62,26 @@ import {
   downloadProjectBackup,
   parseProjectBackup,
 } from "./lib/backup";
+import {
+  inferAssemblyParents,
+  loadAssemblyParents,
+  reconcileAssemblyParents,
+  renamePartInHierarchy,
+  reparentPart,
+  saveAssemblyParents,
+  type AssemblyParentMap,
+} from "./lib/assemblyHierarchy";
+import {
+  createProjectId,
+  deriveProjectTitle,
+  loadActiveLibraryProjectId,
+  loadLibraryPanelOpen,
+  loadModelLibrary,
+  saveActiveLibraryProjectId,
+  saveLibraryPanelOpen,
+  saveModelLibrary,
+  type ModelProject,
+} from "./lib/modelLibrary";
 import { isEnglishLocale, useI18n } from "./lib/i18n";
 import {
   createApiCardId,
@@ -291,7 +313,8 @@ interface BobHistoryEntry {
 }
 
 const NAV_TABS: Array<{ id: ActiveTab; label: string; labelEn: string }> = [
-  { id: "chat", label: "AI 建模", labelEn: "AI Modeling" },
+  { id: "image", label: "图片建模", labelEn: "Image Modeling" },
+  { id: "chat", label: "文本建模", labelEn: "Text Modeling" },
   { id: "code", label: "代码编辑", labelEn: "Code" },
   { id: "inspect", label: "几何检查", labelEn: "Inspect" },
   { id: "skill", label: "Skill 文档", labelEn: "Skill Docs" },
@@ -443,6 +466,7 @@ export default function App() {
       : null;
     setBobEvalBusy(true);
     bobNonAffineInFlightRef.current += 1;
+    const evalStartedAt = Date.now();
     try {
       const next = await enqueueBobMutation(() =>
         evalBobScript({ code, strict: strictMode })
@@ -453,6 +477,16 @@ export default function App() {
       }
       applyBobSnapshot(next, { preserveCodeDraft: !next.observation.ok });
       fetchEnginesStatus().then(setEnginesStatus).catch(() => {});
+      if (next.observation.ok && next.code.trim() && Object.keys(next.observation.parts || {}).length > 0) {
+        recordModelProject({
+          engine: "bob",
+          code: next.code,
+          unit: "m",
+          parts: next.observation.parts,
+          modelingDurationMs: Date.now() - evalStartedAt,
+          silent: true,
+        });
+      }
     } catch (err) {
       showViewportNotice(
         err instanceof Error ? err.message : t("Bob 执行失败", "Bob eval failed"),
@@ -529,6 +563,21 @@ export default function App() {
         showViewportNotice(t(`已导入资产 ${res.filename}`, `Imported asset ${res.filename}`), 4000);
       }
       fetchEnginesStatus().then(setEnginesStatus).catch(() => {});
+      if (ext === "pipe") {
+        // Triggered from Bob .pipe import — record saved project
+        const latestBob = bobSnapshotRef.current;
+        if (latestBob?.observation?.ok && latestBob.code.trim() && Object.keys(latestBob.observation.parts || {}).length > 0) {
+          recordModelProject({
+            asNew: true,
+            explicitTitle: file.name.replace(/\.pipe$/i, ""),
+            engine: "bob",
+            code: latestBob.code,
+            unit: "m",
+            parts: latestBob.observation.parts,
+            silent: true,
+          });
+        }
+      }
     } catch (err) {
       showViewportNotice(
         err instanceof Error ? err.message : t("Bob 文件导入失败", "Bob import failed"),
@@ -708,11 +757,114 @@ export default function App() {
   const [modelingProgress, setModelingProgress] = useState<ModelingProgressState | null>(null);
   const [liveToolTrace, setLiveToolTrace] = useState<ToolTraceEntry[]>([]);
   const [streamingNewParts, setStreamingNewParts] = useState<string[]>([]);
+  const [lastAgentOutcome, setLastAgentOutcome] = useState<ImageRunOutcome | null>(null);
   const [modelQuota, setModelQuota] = useState<ModelQuotaSnapshot | null>(null);
   const [loadingQuota, setLoadingQuota] = useState(false);
   const noticeTimerRef = useRef<number | null>(null);
   const progressClearTimerRef = useRef<number | null>(null);
   const agentAbortRef = useRef<AbortController | null>(null);
+
+  const [modelLibrary, setModelLibrary] = useState<ModelProject[]>(() => loadModelLibrary());
+  const [libraryOpen, setLibraryOpen] = useState<boolean>(() => loadLibraryPanelOpen());
+  const [activeLibraryProjectId, setActiveLibraryProjectId] = useState<string | null>(() =>
+    loadActiveLibraryProjectId()
+  );
+  const [loadingProjectId, setLoadingProjectId] = useState<string | null>(null);
+  const modelLibraryRef = useRef<ModelProject[]>(modelLibrary);
+  const activeLibraryProjectIdRef = useRef<string | null>(activeLibraryProjectId);
+  const thumbnailTimerRef = useRef<number | null>(null);
+
+  const activePartsMap =
+    activeEngine === "bob" ? bobViewportParts : snapshot?.observation?.parts || {};
+  const activePartNames = Object.keys(activePartsMap);
+  const activePartCount = activePartNames.length;
+  const activePartNamesKey = activePartNames.join("\u0000");
+
+  const [assemblyParentsByEngine, setAssemblyParentsByEngine] = useState<{
+    sculta: AssemblyParentMap;
+    bob: AssemblyParentMap;
+  }>(() => ({
+    sculta: loadAssemblyParents("sculta"),
+    bob: loadAssemblyParents("bob"),
+  }));
+  const activeAssemblyParents = assemblyParentsByEngine[activeEngine];
+
+  useEffect(() => {
+    const names = activePartNamesKey ? activePartNamesKey.split("\u0000") : [];
+    if (names.length === 0) return;
+    setAssemblyParentsByEngine((prev) => {
+      const curr = prev[activeEngine];
+      const next = reconcileAssemblyParents(curr, names);
+      const currKeys = Object.keys(curr);
+      const nextKeys = Object.keys(next);
+      const unchanged =
+        currKeys.length === nextKeys.length &&
+        currKeys.every((k) => curr[k] === next[k]);
+      if (unchanged) return prev;
+      saveAssemblyParents(next, activeEngine);
+      return { ...prev, [activeEngine]: next };
+    });
+  }, [activeEngine, activePartNamesKey]);
+
+  const handleReparentPart = (childPart: string, newParent: string | null) => {
+    const names = Object.keys(
+      activeEngine === "bob"
+        ? bobSnapshotRef.current?.observation?.parts || {}
+        : snapshotRef.current?.observation?.parts || {},
+    );
+    const res = reparentPart(assemblyParentsByEngine[activeEngine], childPart, newParent, names);
+    if (!res.changed) {
+      if (res.reason === "cycle") {
+        showViewportNotice(
+          t("无法将父零件嵌套到自身子零件下", "Cannot nest a parent inside its own child"),
+          3200,
+        );
+      }
+      return;
+    }
+    saveAssemblyParents(res.next, activeEngine);
+    setAssemblyParentsByEngine((prev) => ({ ...prev, [activeEngine]: res.next }));
+    showViewportNotice(
+      newParent
+        ? t(`已将 @${childPart} 嵌套至 @${newParent} 下`, `Nested @${childPart} under @${newParent}`)
+        : t(`已将 @${childPart} 移至根层级`, `Moved @${childPart} to root level`),
+      3000,
+    );
+  };
+
+  const handleAutoGroupAssembly = () => {
+    const names = Object.keys(
+      activeEngine === "bob"
+        ? bobSnapshotRef.current?.observation?.parts || {}
+        : snapshotRef.current?.observation?.parts || {},
+    );
+    const inferred = inferAssemblyParents(names);
+    const count = Object.keys(inferred).length;
+    saveAssemblyParents(inferred, activeEngine);
+    setAssemblyParentsByEngine((prev) => ({ ...prev, [activeEngine]: inferred }));
+    showViewportNotice(
+      count > 0
+        ? t(`已按名称前缀自动建立 ${count} 组嵌套关系`, `Auto-nested ${count} part(s) by prefix`)
+        : t("未检测到可自动归类的前缀父子关系", "No matching prefix hierarchy detected"),
+      3200,
+    );
+  };
+
+  const handleFlattenAssembly = () => {
+    saveAssemblyParents({}, activeEngine);
+    setAssemblyParentsByEngine((prev) => ({ ...prev, [activeEngine]: {} }));
+    showViewportNotice(t("已清除所有父子嵌套关系", "Flattened assembly hierarchy"), 2800);
+  };
+
+  const latestThreadReferenceImages = (() => {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const m = messages[i];
+      if (m.role !== "user" || !m.images || m.images.length === 0) continue;
+      const valid = m.images.filter((img) => Boolean(img && img.data && img.previewUrl));
+      if (valid.length > 0) return valid;
+    }
+    return [] as ChatImage[];
+  })();
 
   const setSceneUndoStack = (
     updater: SceneHistoryEntry[] | ((prev: SceneHistoryEntry[]) => SceneHistoryEntry[])
@@ -769,9 +921,314 @@ export default function App() {
   useEffect(() => {
     return () => {
       if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current);
+      if (thumbnailTimerRef.current) window.clearTimeout(thumbnailTimerRef.current);
       if (agentAbortRef.current) agentAbortRef.current.abort();
     };
   }, []);
+
+  useEffect(() => {
+    modelLibraryRef.current = modelLibrary;
+    saveModelLibrary(modelLibrary);
+  }, [modelLibrary]);
+
+  useEffect(() => {
+    saveLibraryPanelOpen(libraryOpen);
+    const raf = window.requestAnimationFrame(() => {
+      window.dispatchEvent(new Event("resize"));
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [libraryOpen]);
+
+  useEffect(() => {
+    activeLibraryProjectIdRef.current = activeLibraryProjectId;
+    saveActiveLibraryProjectId(activeLibraryProjectId);
+  }, [activeLibraryProjectId]);
+
+  const scheduleThumbnailCapture = (projectId: string) => {
+    if (thumbnailTimerRef.current) {
+      window.clearTimeout(thumbnailTimerRef.current);
+      thumbnailTimerRef.current = null;
+    }
+    thumbnailTimerRef.current = window.setTimeout(() => {
+      thumbnailTimerRef.current = null;
+      const thumb = viewportActionsRef.current?.captureThumbnail() ?? null;
+      if (!thumb) return;
+      setModelLibrary((prev) =>
+        prev.map((proj) => (proj.id === projectId ? { ...proj, thumbnail: thumb } : proj))
+      );
+    }, 1100);
+  };
+
+  const recordModelProject = (options?: {
+    asNew?: boolean;
+    explicitTitle?: string;
+    engine?: ModelingEngine;
+    code?: string;
+    unit?: ScultaUnit;
+    parts?: Record<string, { faces?: number }>;
+    threadId?: string | null;
+    modelingDurationMs?: number;
+    silent?: boolean;
+  }): ModelProject | null => {
+    const engine: ModelingEngine = options?.engine ?? activeEngine;
+    const rawCode =
+      options?.code ??
+      (engine === "bob"
+        ? bobSnapshotRef.current?.code || latestBobCodeRef.current
+        : snapshotRef.current?.code || latestScultaCodeRef.current);
+    const code = (rawCode || "").trim();
+    if (!code) {
+      if (!options?.silent) {
+        showViewportNotice(t("当前场景为空，无法保存至模型库。", "Current scene is empty."), 3200);
+      }
+      return null;
+    }
+
+    const partsObj: Record<string, { faces?: number }> =
+      options?.parts ??
+      (engine === "bob"
+        ? bobSnapshotRef.current?.observation?.parts || {}
+        : snapshotRef.current?.observation?.parts || {});
+    const partNames = Object.keys(partsObj);
+    const partCount = partNames.length;
+    const faces = partNames.reduce((sum, name) => sum + (partsObj[name]?.faces || 0), 0);
+    const unit: ScultaUnit =
+      options?.unit ??
+      (engine === "bob" ? "m" : ((snapshotRef.current?.unit || "mm") as ScultaUnit));
+    const targetThreadId =
+      options?.threadId !== undefined
+        ? options.threadId
+        : messages.length > 0
+          ? activeThreadIdRef.current
+          : null;
+    const linkedThread = targetThreadId
+      ? threads.find((tr) => tr.id === targetThreadId)
+      : undefined;
+    const threadTitle =
+      linkedThread?.title ||
+      (targetThreadId === activeThreadIdRef.current && messages.length > 0
+        ? deriveThreadTitle(messages)
+        : undefined);
+    const assemblyParents = { ...(assemblyParentsByEngine[engine] || {}) };
+    const capturedThumb = viewportActionsRef.current?.captureThumbnail() ?? null;
+    const now = Date.now();
+
+    const currentActiveId = activeLibraryProjectIdRef.current;
+    const existing =
+      !options?.asNew && currentActiveId
+        ? modelLibraryRef.current.find((p) => p.id === currentActiveId) ?? null
+        : null;
+    const shouldUpdateExisting = Boolean(
+      existing &&
+        existing.engine === engine &&
+        (!options?.silent ||
+          !targetThreadId ||
+          !existing.threadId ||
+          existing.threadId === targetThreadId)
+    );
+
+    const validDurationMs =
+      typeof options?.modelingDurationMs === "number" &&
+      Number.isFinite(options.modelingDurationMs) &&
+      options.modelingDurationMs >= 0
+        ? Math.round(options.modelingDurationMs)
+        : undefined;
+
+    let saved: ModelProject;
+    if (shouldUpdateExisting && existing) {
+      saved = {
+        ...existing,
+        title: options?.explicitTitle?.trim() || existing.title,
+        code: rawCode || code,
+        unit,
+        partCount,
+        faces,
+        thumbnail: capturedThumb ?? existing.thumbnail,
+        threadId: targetThreadId ?? existing.threadId,
+        assemblyParents,
+        modelingDurationMs: validDurationMs ?? existing.modelingDurationMs,
+        updatedAt: now,
+      };
+      // Update in-place to preserve the user's custom drag-and-drop card order
+      setModelLibrary((prev) =>
+        prev.map((p) => (p.id === saved.id ? saved : p)).slice(0, 30)
+      );
+    } else {
+      saved = {
+        id: createProjectId(),
+        title: deriveProjectTitle({
+          explicitTitle: options?.explicitTitle,
+          threadTitle,
+          code: rawCode || code,
+          partNames,
+          engine,
+        }),
+        engine,
+        code: rawCode || code,
+        unit,
+        partCount,
+        faces,
+        thumbnail: capturedThumb,
+        threadId: targetThreadId,
+        assemblyParents,
+        ...(validDurationMs !== undefined ? { modelingDurationMs: validDurationMs } : {}),
+        createdAt: now,
+        updatedAt: now,
+      };
+      setModelLibrary((prev) => [saved, ...prev].slice(0, 30));
+    }
+
+    activeLibraryProjectIdRef.current = saved.id;
+    setActiveLibraryProjectId(saved.id);
+    // Capture a fresh frame shortly after Three.js finishes rendering any newly loaded GLB
+    scheduleThumbnailCapture(saved.id);
+
+    if (!options?.silent) {
+      showViewportNotice(
+        shouldUpdateExisting
+          ? t(`已更新模型库工程「${saved.title}」`, `Updated project "${saved.title}"`)
+          : t(`已保存至模型库「${saved.title}」`, `Saved to library as "${saved.title}"`),
+        3200
+      );
+    }
+    return saved;
+  };
+
+  const handleOpenLibraryProject = async (project: ModelProject) => {
+    if (chatLoading || evalBusy || bobEvalBusy || switchingEngine || loadingProjectId) return;
+    setLoadingProjectId(project.id);
+    setCodeError(null);
+    setImportNotice(null);
+    try {
+      if (project.engine !== activeEngine) {
+        setSwitchingEngine(true);
+        try {
+          const status = await switchModelingEngine(project.engine);
+          setEnginesStatus(status);
+          setActiveEngine(project.engine);
+        } finally {
+          setSwitchingEngine(false);
+        }
+      }
+
+      const nextParents = project.assemblyParents || {};
+      saveAssemblyParents(nextParents, project.engine);
+      setAssemblyParentsByEngine((prev) => ({ ...prev, [project.engine]: nextParents }));
+
+      if (project.threadId) {
+        const foundThread = threads.find((tr) => tr.id === project.threadId);
+        if (foundThread) {
+          activeThreadIdRef.current = foundThread.id;
+          setActiveThreadId(foundThread.id);
+          setMessages(foundThread.messages);
+        }
+      }
+
+      setSelectedPart(null);
+      setViewportMode("3d");
+      activeLibraryProjectIdRef.current = project.id;
+      setActiveLibraryProjectId(project.id);
+
+      if (project.engine === "bob") {
+        setBobUndoStack([]);
+        setBobRedoStack([]);
+        latestBobCodeRef.current = project.code;
+        setBobCodeDraft(project.code);
+        setBobEvalBusy(true);
+        bobNonAffineInFlightRef.current += 1;
+        try {
+          const next = await enqueueBobMutation(() =>
+            evalBobScript({ code: project.code, strict: strictMode })
+          );
+          applyBobSnapshot(next, { preserveCodeDraft: !next.observation.ok });
+          fetchEnginesStatus().then(setEnginesStatus).catch(() => {});
+        } finally {
+          bobNonAffineInFlightRef.current = Math.max(0, bobNonAffineInFlightRef.current - 1);
+          setBobEvalBusy(false);
+        }
+      } else {
+        setSceneUndoStack([]);
+        setSceneRedoStack([]);
+        latestScultaCodeRef.current = project.code;
+        latestScultaUnitRef.current = project.unit || "mm";
+        setCodeDraft(project.code);
+        setEvalBusy(true);
+        scultaNonAffineInFlightRef.current += 1;
+        try {
+          const next = await enqueueScultaMutation(() =>
+            evalScript({
+              code: project.code,
+              strict: strictMode,
+              unit: project.unit || "mm",
+              replace: true,
+            })
+          );
+          applySnapshot(next);
+          if (next.permissiveWarning) {
+            setImportNotice(next.permissiveWarning);
+          }
+        } finally {
+          scultaNonAffineInFlightRef.current = Math.max(0, scultaNonAffineInFlightRef.current - 1);
+          setEvalBusy(false);
+        }
+      }
+
+      if (!project.thumbnail) {
+        scheduleThumbnailCapture(project.id);
+      }
+      showViewportNotice(t(`已打开工程「${project.title}」`, `Opened project "${project.title}"`), 3200);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : t("打开模型工程失败", "Failed to open project");
+      showViewportNotice(msg, 4500);
+    } finally {
+      setLoadingProjectId(null);
+    }
+  };
+
+  const handleRenameLibraryProject = (projectId: string, nextTitle: string) => {
+    const trimmed = nextTitle.trim();
+    if (!trimmed) return;
+    setModelLibrary((prev) =>
+      prev.map((proj) =>
+        proj.id === projectId ? { ...proj, title: trimmed.slice(0, 48), updatedAt: Date.now() } : proj
+      )
+    );
+  };
+
+  const handleDeleteLibraryProject = (projectId: string) => {
+    setModelLibrary((prev) => prev.filter((proj) => proj.id !== projectId));
+    if (activeLibraryProjectIdRef.current === projectId) {
+      activeLibraryProjectIdRef.current = null;
+      setActiveLibraryProjectId(null);
+    }
+    showViewportNotice(t("已从模型库移除该工程", "Removed project from library"), 2800);
+  };
+
+  const handleRefreshLibraryThumbnail = (projectId: string) => {
+    const thumb = viewportActionsRef.current?.captureThumbnail() ?? null;
+    if (!thumb) {
+      showViewportNotice(t("请先切换到 3D 视口以更新缩略图", "Switch to 3D viewport to refresh thumbnail"), 3200);
+      return;
+    }
+    setModelLibrary((prev) =>
+      prev.map((proj) => (proj.id === projectId ? { ...proj, thumbnail: thumb, updatedAt: Date.now() } : proj))
+    );
+    showViewportNotice(t("已更新工程缩略图", "Thumbnail updated"), 2400);
+  };
+
+  const handleReorderLibraryProjects = (sourceId: string, targetId: string) => {
+    if (!sourceId || !targetId || sourceId === targetId) return;
+    setModelLibrary((prev) => {
+      const fromIdx = prev.findIndex((p) => p.id === sourceId);
+      const toIdx = prev.findIndex((p) => p.id === targetId);
+      if (fromIdx === -1 || toIdx === -1 || fromIdx === toIdx) return prev;
+      const next = [...prev];
+      const [moved] = next.splice(fromIdx, 1);
+      if (!moved) return prev;
+      next.splice(toIdx, 0, moved);
+      return next;
+    });
+  };
 
   useEffect(() => {
     activeThreadIdRef.current = activeThreadId;
@@ -901,6 +1358,7 @@ export default function App() {
     setCodeError(null);
     setImportNotice(null);
     scultaNonAffineInFlightRef.current += 1;
+    const evalStartedAt = Date.now();
     try {
       const prevSnap: SceneHistoryEntry | null = snapshotRef.current
         ? {
@@ -927,6 +1385,16 @@ export default function App() {
       applySnapshot(next);
       if (next.permissiveWarning) {
         setImportNotice(next.permissiveWarning);
+      }
+      if (next.observation?.ok && next.code.trim() && Object.keys(next.observation.parts || {}).length > 0) {
+        recordModelProject({
+          engine: "sculta",
+          code: next.code,
+          unit: (next.unit || targetUnit) as ScultaUnit,
+          parts: next.observation.parts,
+          modelingDurationMs: Date.now() - evalStartedAt,
+          silent: true,
+        });
       }
       return next;
     } catch (err) {
@@ -1006,10 +1474,21 @@ export default function App() {
       } else {
         setImportNotice(
           t(
-            `已载入 ${next.assetName}（变量 ${next.partName}），可直接在编辑器追加 | cut(...)、| move(...) 等操作并运行，或在 AI 建模中直接修改。`,
+            `已载入 ${next.assetName}（变量 ${next.partName}），可直接在编辑器追加 | cut(...)、| move(...) 等操作并运行，或在文本建模中直接修改。`,
             `Loaded ${next.assetName} as "${next.partName}". Append pipe ops like | cut(...) or | move(...) in Code, or ask AI to edit it.`,
           )
         );
+      }
+      if (next.code.trim() && Object.keys(next.observation?.parts || {}).length > 0) {
+        recordModelProject({
+          asNew: true,
+          explicitTitle: file.name.replace(/\.[^.]+$/, ""),
+          engine: "sculta",
+          code: next.code,
+          unit: (next.unit || "mm") as ScultaUnit,
+          parts: next.observation?.parts || {},
+          silent: true,
+        });
       }
     } catch (err) {
       setCodeError(err instanceof Error ? err.message : t("导入三维模型失败", "Failed to import 3D asset"));
@@ -1210,6 +1689,12 @@ export default function App() {
     const delta = `${newName} = ${oldName}\ndel("${oldName}")`;
     const nextCode = `${base}\n${delta}\n`;
     const notice = t(`已重命名为 @${newName}（代码已同步）`, `Renamed to @${newName} (code synced)`);
+    setAssemblyParentsByEngine((prev) => {
+      const updated = renamePartInHierarchy(prev[activeEngine], oldName, newName);
+      if (updated === prev[activeEngine]) return prev;
+      saveAssemblyParents(updated, activeEngine);
+      return { ...prev, [activeEngine]: updated };
+    });
     if (activeEngine === "bob") {
       void applyBobNonAffineMutation(nextCode, { notice, selectAfter: newName, deltaCode: delta });
       return;
@@ -2071,10 +2556,21 @@ export default function App() {
           }
         : null;
       const selectedPreset = MODEL_OPTIONS.find((opt) => opt.id === modelPresetId) || MODEL_OPTIONS[0];
-      const partMap = snapshot?.observation?.parts || {};
+      const activePartSource =
+        activeEngine === "bob"
+          ? bobSnapshotRef.current?.observation?.parts || {}
+          : snapshotRef.current?.observation?.parts || {};
       const matchedMentions = Array.from(text.matchAll(/@([a-zA-Z0-9_]+)/g))
         .map((m) => m[1])
-        .filter((name): name is string => Boolean(name && partMap[name]));
+        .filter((name): name is string => Boolean(name && activePartSource[name]));
+      const targetPartsPayload = Array.from(new Set(matchedMentions));
+      const referencesPreviousImage =
+        images.length === 0 &&
+        latestThreadReferenceImages.length > 0 &&
+        /(?:原图|参考图|这张图|刚才的图|图片|草图|照片|截图|image|photo|reference|sketch|picture)/i.test(
+          text
+        );
+      const effectiveImages = referencesPreviousImage ? latestThreadReferenceImages : images;
 
       const activeCard =
         activeModelSource === "custom"
@@ -2087,7 +2583,7 @@ export default function App() {
         const bobResult = await streamBobAgentMessage(
           {
             message: text,
-            images: images.map((img) => ({
+            images: effectiveImages.map((img) => ({
               mimeType: img.mimeType,
               data: img.data,
               name: img.name,
@@ -2096,6 +2592,8 @@ export default function App() {
             model: activeCard ? activeCard.model : selectedPreset.model,
             thinkingLevel: activeCard ? undefined : selectedPreset.thinkingLevel,
             strict: strictMode,
+            selectedPart,
+            targetParts: targetPartsPayload,
             ...(useCustomProvider && activeCard
               ? {
                   customProvider: {
@@ -2154,6 +2652,12 @@ export default function App() {
           const nextMessages = [...messagesWithUser, assistantMsg];
           syncThreadMessages(targetThreadId, nextMessages);
           if (activeThreadIdRef.current === targetThreadId) setMessages(nextMessages);
+          setLastAgentOutcome({
+            ok: false,
+            aborted: true,
+            threadId: targetThreadId,
+            ts: Date.now(),
+          });
         } else if (bobResult.response) {
           const res = bobResult.response;
           const assistantMsg: ChatMessage = {
@@ -2172,6 +2676,24 @@ export default function App() {
           completedSuccessfully = true;
           const finalElapsedMs =
             typeof res.elapsedMs === "number" ? res.elapsedMs : Date.now() - runStartedAt;
+          const bobPartsCount = Object.keys(finalBobSnap?.observation?.parts || {}).length;
+          if (finalBobSnap?.code?.trim() && bobPartsCount > 0) {
+            recordModelProject({
+              engine: "bob",
+              code: finalBobSnap.code,
+              unit: "m",
+              parts: finalBobSnap.observation?.parts || {},
+              threadId: targetThreadId,
+              modelingDurationMs: finalElapsedMs,
+              silent: true,
+            });
+          }
+          setLastAgentOutcome({
+            ok: true,
+            threadId: targetThreadId,
+            partCount: bobPartsCount,
+            ts: Date.now(),
+          });
           setModelingProgress((prev) => ({
             engine: "bob",
             stage: "done",
@@ -2194,7 +2716,7 @@ export default function App() {
       const result = await streamAgentMessage(
         {
           message: text,
-          images: images.map((img) => ({
+          images: effectiveImages.map((img) => ({
             mimeType: img.mimeType,
             data: img.data,
             name: img.name,
@@ -2204,7 +2726,8 @@ export default function App() {
           thinkingLevel: activeCard ? undefined : selectedPreset.thinkingLevel,
           strict: strictMode,
           selectedPart,
-          targetParts: Array.from(new Set(matchedMentions)),
+          targetParts: targetPartsPayload,
+          assemblyParents: assemblyParentsByEngine.sculta,
           ...(useCustomProvider && activeCard
             ? {
                 customProvider: {
@@ -2276,6 +2799,12 @@ export default function App() {
         if (activeThreadIdRef.current === targetThreadId) {
           setMessages(nextMessages);
         }
+        setLastAgentOutcome({
+          ok: false,
+          aborted: true,
+          threadId: targetThreadId,
+          ts: Date.now(),
+        });
       } else if (result.response) {
         const res = result.response;
         if (res.snapshot) {
@@ -2312,6 +2841,25 @@ export default function App() {
         completedSuccessfully = true;
         const finalElapsedMs =
           typeof res.elapsedMs === "number" ? res.elapsedMs : Date.now() - runStartedAt;
+        const effectiveScultaSnap = res.snapshot || snapshotRef.current;
+        const scultaPartsCount = Object.keys(effectiveScultaSnap?.observation?.parts || {}).length;
+        if (effectiveScultaSnap?.code?.trim() && scultaPartsCount > 0) {
+          recordModelProject({
+            engine: "sculta",
+            code: effectiveScultaSnap.code,
+            unit: (effectiveScultaSnap.unit || "mm") as ScultaUnit,
+            parts: effectiveScultaSnap.observation?.parts || {},
+            threadId: targetThreadId,
+            modelingDurationMs: finalElapsedMs,
+            silent: true,
+          });
+        }
+        setLastAgentOutcome({
+          ok: true,
+          threadId: targetThreadId,
+          partCount: scultaPartsCount,
+          ts: Date.now(),
+        });
         setModelingProgress((prev) => ({
           engine: "sculta",
           stage: "done",
@@ -2342,12 +2890,20 @@ export default function App() {
           if (activeThreadIdRef.current === targetThreadId) {
             setMessages(nextMessages);
           }
+          setLastAgentOutcome({
+            ok: false,
+            aborted: true,
+            threadId: targetThreadId,
+            ts: Date.now(),
+          });
         }
       } else {
+        const errMsg =
+          err instanceof Error ? err.message : t("请求失败，请稍后重试。", "Request failed. Please try again.");
         const assistantMsg: ChatMessage = {
           id: `e_${Date.now()}`,
           role: "assistant",
-          text: err instanceof Error ? err.message : t("请求失败，请稍后重试。", "Request failed. Please try again."),
+          text: errMsg,
           toolTrace: accumulatedTrace.length > 0 ? accumulatedTrace : undefined,
           error: true,
         };
@@ -2356,6 +2912,12 @@ export default function App() {
         if (activeThreadIdRef.current === targetThreadId) {
           setMessages(nextMessages);
         }
+        setLastAgentOutcome({
+          ok: false,
+          error: errMsg,
+          threadId: targetThreadId,
+          ts: Date.now(),
+        });
       }
     } finally {
       if (agentAbortRef.current === controller) {
@@ -2408,7 +2970,7 @@ export default function App() {
           />
         </div>
 
-        {/* Zone 2: 4 clean single-line text links */}
+        {/* Zone 2: clean single-line navigation tabs */}
         <nav className="flex items-center gap-6 h-full overflow-x-auto">
           {NAV_TABS.map((tab) => {
             const active = activeTab === tab.id;
@@ -2417,7 +2979,11 @@ export default function App() {
                 key={tab.id}
                 type="button"
                 onClick={() => {
-                  if (tab.id === "chat" && activeTab === "chat" && chatPanelCollapsed) {
+                  if (
+                    (tab.id === "chat" || tab.id === "image") &&
+                    activeTab === tab.id &&
+                    chatPanelCollapsed
+                  ) {
                     setChatPanelCollapsed(false);
                   }
                   setActiveTab(tab.id);
@@ -2535,33 +3101,88 @@ export default function App() {
           {/* Left Workbench Panel */}
           <aside
             className={`relative z-20 shrink-0 border-b lg:border-b-0 lg:border-r border-[#DCE0E6] bg-white transition-[width,height] duration-150 ${
-              activeTab === "chat" && chatPanelCollapsed
+              (activeTab === "chat" || activeTab === "image") && chatPanelCollapsed
                 ? "w-full h-10 lg:w-10 lg:h-full overflow-hidden"
                 : "w-full lg:w-[440px] h-[46%] lg:h-full overflow-hidden lg:overflow-visible"
             }`}
           >
-            {activeTab === "chat" && chatPanelCollapsed && (
+            {(activeTab === "chat" || activeTab === "image") && chatPanelCollapsed && (
               <button
                 type="button"
                 onClick={() => setChatPanelCollapsed(false)}
                 className="w-full h-full flex lg:flex-col items-center justify-center lg:justify-start gap-2 lg:gap-3 px-4 lg:px-0 lg:py-3.5 text-[#4B5563] hover:text-[#0F766E] hover:bg-[#F0FDFA]/60 transition-colors"
-                title={t("展开 Sculta AI 建模面板", "Expand Sculta AI Modeling panel")}
-                aria-label={t("展开 Sculta AI 建模面板", "Expand Sculta AI Modeling panel")}
+                title={
+                  activeTab === "image"
+                    ? t("展开图片建模面板", "Expand Image Modeling panel")
+                    : t("展开 Sculta 文本建模面板", "Expand Sculta Text Modeling panel")
+                }
+                aria-label={
+                  activeTab === "image"
+                    ? t("展开图片建模面板", "Expand Image Modeling panel")
+                    : t("展开 Sculta 文本建模面板", "Expand Sculta Text Modeling panel")
+                }
               >
                 <QiSidebarLeftOpen size={16} optical className="shrink-0" />
                 {chatLoading && (
                   <QiLoader size={13} optical className="animate-spin text-[#0F766E] shrink-0" />
                 )}
                 <span className="text-xs font-medium tracking-wide whitespace-nowrap lg:[writing-mode:vertical-rl]">
-                  {chatLoading ? t("AI 建模中...", "Generating...") : t("展开 AI 建模", "Expand AI")}
+                  {chatLoading
+                    ? t("建模中...", "Generating...")
+                    : activeTab === "image"
+                      ? t("展开图片建模", "Expand Image")
+                      : t("展开文本建模", "Expand Text")}
                 </span>
               </button>
             )}
+            <div className={activeTab === "image" && !chatPanelCollapsed ? "h-full" : "hidden"}>
+              <ImageModelingPanel
+                engine={activeEngine}
+                loading={chatLoading}
+                model={modelPresetId}
+                onModelChange={setModelPresetId}
+                activeModelSource={activeModelSource}
+                onActiveModelSourceChange={setActiveModelSource}
+                apiCards={apiCards}
+                activeApiCardId={activeApiCardId}
+                apiCardKeys={apiCardKeys}
+                onSelectApiCard={handleSelectApiCard}
+                onOpenApiCardManager={handleOpenApiCardManager}
+                modelQuota={modelQuota}
+                modelingProgress={modelingProgress}
+                existingPartCount={activePartCount}
+                selectedPart={selectedPart}
+                hasThreadMessages={messages.length > 0}
+                lastRunOutcome={lastAgentOutcome}
+                threads={threads}
+                activeThreadId={activeThreadId}
+                onNewThread={() => {
+                  setLastAgentOutcome(null);
+                  handleNewThread();
+                }}
+                onSelectThread={(threadId) => {
+                  setLastAgentOutcome(null);
+                  handleSelectThread(threadId);
+                  setChatPanelCollapsed(false);
+                  setActiveTab("chat");
+                }}
+                onDeleteThread={handleDeleteThread}
+                onCollapse={() => setChatPanelCollapsed(true)}
+                onGenerate={(prompt, images) => void handleSendMessage(prompt, images)}
+                onStop={handleStopModeling}
+                onOpenTextModeling={() => {
+                  setChatPanelCollapsed(false);
+                  setActiveTab("chat");
+                  setFocusComposerTick((n) => n + 1);
+                }}
+              />
+            </div>
             <div className={activeTab === "chat" && !chatPanelCollapsed ? "h-full" : "hidden"}>
               <AgentPanel
                 messages={messages}
                 threads={threads}
                 activeThreadId={activeThreadId}
+                threadReferenceImages={latestThreadReferenceImages}
                 input={chatInput}
                 onInputChange={setChatInput}
                 attachments={chatAttachments}
@@ -2586,6 +3207,10 @@ export default function App() {
                 unit={activeEngine === "bob" ? "m" : snapshot?.unit || "mm"}
                 selectedPart={selectedPart}
                 onSelectPart={setSelectedPart}
+                assemblyParents={activeAssemblyParents}
+                onReparentPart={handleReparentPart}
+                onAutoGroupAssembly={handleAutoGroupAssembly}
+                onFlattenAssembly={handleFlattenAssembly}
                 focusComposerTick={focusComposerTick}
                 onRecallMessage={handleRecallMessage}
                 onStop={handleStopModeling}
@@ -2743,103 +3368,135 @@ export default function App() {
                   snapshot={snapshot}
                   onRefresh={handleRefreshState}
                   busy={evalBusy || chatLoading}
+                  selectedPart={selectedPart}
+                  onSelectPart={setSelectedPart}
+                  onMentionPart={handleMentionPart}
+                  assemblyParents={assemblyParentsByEngine.sculta}
+                  onReparentPart={handleReparentPart}
+                  onAutoGroupAssembly={handleAutoGroupAssembly}
+                  onFlattenAssembly={handleFlattenAssembly}
                 />
               ))}
           </aside>
 
-          {/* Right Live 3D / Studio PNG / Blueprint SVG Viewport */}
-          <section className="flex-1 min-w-0 min-h-0 flex">
-            <Viewport3D
-              actionsRef={viewportActionsRef}
-              mode={viewportMode}
-              onModeChange={(nextMode) => {
-                if (nextMode === "png" && activeEngine === "bob") {
-                  setBobPngSource("views");
+          {/* Right Live 3D / Studio PNG / Blueprint SVG Viewport + Persistent Model Library */}
+          <div className="flex-1 min-w-0 min-h-0 flex flex-row relative overflow-hidden">
+            <section className="flex-1 min-w-0 min-h-0 flex">
+              <Viewport3D
+                actionsRef={viewportActionsRef}
+                mode={viewportMode}
+                onModeChange={(nextMode) => {
+                  if (nextMode === "png" && activeEngine === "bob") {
+                    setBobPngSource("views");
+                  }
+                  setViewportMode(nextMode);
+                }}
+                renderView={renderView}
+                onRenderViewChange={(nextView) => {
+                  if (activeEngine === "bob") {
+                    setBobPngSource("views");
+                  }
+                  setRenderView(nextView);
+                }}
+                revision={
+                  activeEngine === "bob"
+                    ? bobSnapshot?.revision ?? 0
+                    : snapshot?.revision ?? 0
                 }
-                setViewportMode(nextMode);
-              }}
-              renderView={renderView}
-              onRenderViewChange={(nextView) => {
-                if (activeEngine === "bob") {
-                  setBobPngSource("views");
+                glbAvailable={
+                  activeEngine === "bob"
+                    ? bobSnapshot?.glbAvailable ?? false
+                    : snapshot?.glbAvailable ?? false
                 }
-                setRenderView(nextView);
+                unit={activeEngine === "bob" ? "m" : snapshot?.unit || "mm"}
+                parts={
+                  activeEngine === "bob"
+                    ? bobViewportParts
+                    : snapshot?.observation?.parts || {}
+                }
+                isBusy={evalBusy || bobEvalBusy || bobRenderBusy || chatLoading}
+                selectedPart={selectedPart}
+                onSelectPart={setSelectedPart}
+                onMentionPart={handleMentionPart}
+                onDeletePart={handleDeletePart}
+                onDeleteParts={handleDeleteParts}
+                onDuplicatePart={handleDuplicatePart}
+                onRenamePart={handleRenamePart}
+                onTransformPart={handleTransformPart}
+                onTransformParts={handleTransformParts}
+                onPreviewTransformCode={handlePreviewTransformCode}
+                viewportNotice={viewportNotice}
+                onUndoLastAction={() => void handleUndo()}
+                canUndoAction={
+                  activeEngine === "bob" ? bobHistory.length > 0 : sceneHistory.length > 0
+                }
+                onRedoLastAction={() => void handleRedo()}
+                canRedoAction={
+                  activeEngine === "bob" ? bobRedoHistory.length > 0 : sceneRedoHistory.length > 0
+                }
+                onDismissNotice={() => setViewportNotice(null)}
+                isStreaming={chatLoading}
+                streamingStageText={streamingStatus}
+                modelingProgress={modelingProgress}
+                streamingNewParts={streamingNewParts}
+                animation={activeEngine === "bob" ? null : snapshot?.animation ?? null}
+                engineLabel={activeEngine === "bob" ? "Bob" : "Sculta"}
+                glbUrlOverride={
+                  activeEngine === "bob" && bobSnapshot?.glbAvailable
+                    ? buildBobGlbUrl(bobSnapshot.revision)
+                    : undefined
+                }
+                pngUrlOverride={
+                  activeEngine === "bob"
+                    ? bobSnapshot?.glbAvailable
+                      ? bobPngSource === "raytrace" && bobSnapshot.renderAvailable
+                        ? buildBobRenderImageUrl(bobSnapshot.renderRevision)
+                        : buildBobViewPngUrl(bobSnapshot.revision, renderView, 768)
+                      : ""
+                    : undefined
+                }
+                svgUrlOverride={
+                  activeEngine === "bob"
+                    ? bobSnapshot?.glbAvailable
+                      ? buildBobBlueprintSvgUrl(bobSnapshot.revision)
+                      : ""
+                    : undefined
+                }
+                raytraceToggle={
+                  activeEngine === "bob"
+                    ? {
+                        active: bobPngSource === "raytrace" && Boolean(bobSnapshot?.renderAvailable),
+                        available: Boolean(bobSnapshot?.renderAvailable),
+                        onSelect: () => setBobPngSource("raytrace"),
+                      }
+                    : undefined
+                }
+              />
+            </section>
+            <ModelLibraryPanel
+              open={libraryOpen}
+              onToggleOpen={setLibraryOpen}
+              projects={modelLibrary}
+              activeProjectId={activeLibraryProjectId}
+              activeEngine={activeEngine}
+              canSaveCurrent={Boolean(
+                (activeEngine === "bob"
+                  ? bobSnapshot?.code || bobCodeDraft
+                  : snapshot?.code || codeDraft
+                ).trim()
+              )}
+              savingBusy={evalBusy || bobEvalBusy || chatLoading}
+              loadingProjectId={loadingProjectId}
+              onSaveCurrent={() => {
+                recordModelProject({ asNew: false, silent: false });
               }}
-              revision={
-                activeEngine === "bob"
-                  ? bobSnapshot?.revision ?? 0
-                  : snapshot?.revision ?? 0
-              }
-              glbAvailable={
-                activeEngine === "bob"
-                  ? bobSnapshot?.glbAvailable ?? false
-                  : snapshot?.glbAvailable ?? false
-              }
-              unit={activeEngine === "bob" ? "m" : snapshot?.unit || "mm"}
-              parts={
-                activeEngine === "bob"
-                  ? bobViewportParts
-                  : snapshot?.observation?.parts || {}
-              }
-              isBusy={evalBusy || bobEvalBusy || bobRenderBusy || chatLoading}
-              selectedPart={selectedPart}
-              onSelectPart={setSelectedPart}
-              onMentionPart={handleMentionPart}
-              onDeletePart={handleDeletePart}
-              onDeleteParts={handleDeleteParts}
-              onDuplicatePart={handleDuplicatePart}
-              onRenamePart={handleRenamePart}
-              onTransformPart={handleTransformPart}
-              onTransformParts={handleTransformParts}
-              onPreviewTransformCode={handlePreviewTransformCode}
-              viewportNotice={viewportNotice}
-              onUndoLastAction={() => void handleUndo()}
-              canUndoAction={
-                activeEngine === "bob" ? bobHistory.length > 0 : sceneHistory.length > 0
-              }
-              onRedoLastAction={() => void handleRedo()}
-              canRedoAction={
-                activeEngine === "bob" ? bobRedoHistory.length > 0 : sceneRedoHistory.length > 0
-              }
-              onDismissNotice={() => setViewportNotice(null)}
-              isStreaming={chatLoading}
-              streamingStageText={streamingStatus}
-              modelingProgress={modelingProgress}
-              streamingNewParts={streamingNewParts}
-              animation={activeEngine === "bob" ? null : snapshot?.animation ?? null}
-              engineLabel={activeEngine === "bob" ? "Bob" : "Sculta"}
-              glbUrlOverride={
-                activeEngine === "bob" && bobSnapshot?.glbAvailable
-                  ? buildBobGlbUrl(bobSnapshot.revision)
-                  : undefined
-              }
-              pngUrlOverride={
-                activeEngine === "bob"
-                  ? bobSnapshot?.glbAvailable
-                    ? bobPngSource === "raytrace" && bobSnapshot.renderAvailable
-                      ? buildBobRenderImageUrl(bobSnapshot.renderRevision)
-                      : buildBobViewPngUrl(bobSnapshot.revision, renderView, 768)
-                    : ""
-                  : undefined
-              }
-              svgUrlOverride={
-                activeEngine === "bob"
-                  ? bobSnapshot?.glbAvailable
-                    ? buildBobBlueprintSvgUrl(bobSnapshot.revision)
-                    : ""
-                  : undefined
-              }
-              raytraceToggle={
-                activeEngine === "bob"
-                  ? {
-                      active: bobPngSource === "raytrace" && Boolean(bobSnapshot?.renderAvailable),
-                      available: Boolean(bobSnapshot?.renderAvailable),
-                      onSelect: () => setBobPngSource("raytrace"),
-                    }
-                  : undefined
-              }
+              onOpenProject={(proj) => void handleOpenLibraryProject(proj)}
+              onRenameProject={handleRenameLibraryProject}
+              onDeleteProject={handleDeleteLibraryProject}
+              onReorderProjects={handleReorderLibraryProjects}
+              onRefreshThumbnail={handleRefreshLibraryThumbnail}
             />
-          </section>
+          </div>
         </main>
       )}
     </div>

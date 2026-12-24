@@ -18,9 +18,12 @@ import {
   QiStop,
   QiRotateCcw,
   QiSidebarLeftClose,
+  Qi4CirclesTree,
 } from "qingicon-react";
 import { formatCardHost, getProviderPreset, getProviderPresetText, isValidCustomProviderConfig } from "../lib/providers";
 import { isEnglishLocale, useI18n } from "../lib/i18n";
+import type { AssemblyParentMap } from "../lib/assemblyHierarchy";
+import { AssemblyTreeView } from "./AssemblyTreeView";
 import { LanguageToggle } from "./LanguageToggle";
 import { MarkdownMessage } from "./MarkdownMessage";
 import { ModelingProgressBar } from "./ModelingProgressBar";
@@ -77,9 +80,14 @@ interface AgentPanelProps {
   onRollbackCheckpoint?: (checkpointId: string) => void;
   onCollapse?: () => void;
   engine?: "sculta" | "bob";
+  threadReferenceImages?: ChatImage[];
+  assemblyParents?: AssemblyParentMap;
+  onReparentPart?: (childPart: string, newParent: string | null) => void;
+  onAutoGroupAssembly?: () => void;
+  onFlattenAssembly?: () => void;
 }
 
-function formatThreadTime(ts: number, isEn: boolean): string {
+export function formatThreadTime(ts: number, isEn: boolean): string {
   const diff = Date.now() - ts;
   if (diff < 60_000) return isEn ? "Just now" : "刚刚";
   if (diff < 3_600_000) {
@@ -94,7 +102,7 @@ function formatThreadTime(ts: number, isEn: boolean): string {
   return `${d.getMonth() + 1}/${d.getDate()} ${hh}:${mm}`;
 }
 
-const MAX_IMAGES = 4;
+export const MAX_IMAGES = 4;
 const MAX_RAW_FILE_BYTES = 12 * 1024 * 1024;
 const MAX_IMAGE_DIM = 1600;
 const SUPPORTED_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
@@ -121,7 +129,7 @@ function loadHtmlImage(src: string): Promise<HTMLImageElement> {
   });
 }
 
-async function normalizeImageFile(file: File): Promise<ChatImage> {
+export async function normalizeImageFile(file: File): Promise<ChatImage> {
   const en = isEnglishLocale();
   if (file.size > MAX_RAW_FILE_BYTES) {
     throw new Error(
@@ -296,7 +304,7 @@ function getQuotaRemainingSec(info?: ModelQuotaInfo, nowMs = Date.now()): number
   return Math.max(0, Math.ceil((info.cooldownUntil - nowMs) / 1000));
 }
 
-function ModelSelector({
+export function ModelSelector({
   value,
   onChange,
   modelQuota,
@@ -735,7 +743,7 @@ function ModelQuotaBadge({
   );
 }
 
-function extractImageFiles(dataTransfer: DataTransfer | null): File[] {
+export function extractImageFiles(dataTransfer: DataTransfer | null): File[] {
   if (!dataTransfer) return [];
 
   const isImageFile = (file: File | null): file is File => {
@@ -779,7 +787,7 @@ function extractImageFiles(dataTransfer: DataTransfer | null): File[] {
   return fromFiles;
 }
 
-function extractHtmlDataImage(dataTransfer: DataTransfer | null): File | null {
+export function extractHtmlDataImage(dataTransfer: DataTransfer | null): File | null {
   if (!dataTransfer) return null;
   const html = dataTransfer.getData("text/html");
   if (!html) return null;
@@ -838,18 +846,24 @@ function ToolTraceList({
   onRollbackCheckpoint,
   rollbackDisabled = false,
   defaultExpanded = false,
+  engine,
 }: {
   trace: ToolTraceEntry[];
   harness?: AgentHarnessSummary;
   onRollbackCheckpoint?: (checkpointId: string) => void;
   rollbackDisabled?: boolean;
   defaultExpanded?: boolean;
+  engine?: "sculta" | "bob";
 }) {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(defaultExpanded);
   if (!trace || trace.length === 0) return null;
   const totalMs = trace.reduce((sum, entry) => sum + entry.elapsedMs, 0);
   const allOk = trace.every((entry) => entry.ok);
+  const toolEngineLabel =
+    trace.some((entry) => entry.tool.startsWith("bob_")) || engine === "bob"
+      ? "Bob"
+      : "Sculta";
 
   return (
     <div className="mt-2 border border-[#E5E7EB] rounded-lg bg-[#FAFAFB] overflow-hidden">
@@ -872,8 +886,8 @@ function ToolTraceList({
             )}
             <span className="truncate font-medium">
               {t(
-                `执行了 ${trace.length} 次 Sculta 工具调用`,
-                `Ran ${trace.length} Sculta tool call${trace.length === 1 ? "" : "s"}`,
+                `执行了 ${trace.length} 次 ${toolEngineLabel} 工具调用`,
+                `Ran ${trace.length} ${toolEngineLabel} tool call${trace.length === 1 ? "" : "s"}`,
               )}
             </span>
             {harness && (
@@ -970,6 +984,11 @@ export function AgentPanel({
   onRollbackCheckpoint,
   onCollapse,
   engine = "sculta",
+  threadReferenceImages = [],
+  assemblyParents = {},
+  onReparentPart,
+  onAutoGroupAssembly,
+  onFlattenAssembly,
 }: AgentPanelProps) {
   const { isEn, t } = useI18n();
   const [attachError, setAttachError] = useState<string | null>(null);
@@ -977,6 +996,7 @@ export function AgentPanel({
   const [isDragging, setIsDragging] = useState(false);
   const [previewModal, setPreviewModal] = useState<ChatImage | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [assemblyTreeOpen, setAssemblyTreeOpen] = useState(false);
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [mentionRange, setMentionRange] = useState<{ start: number; end: number } | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
@@ -1463,8 +1483,8 @@ export function AgentPanel({
         <div className="min-w-0">
           <h2 className="text-sm font-semibold text-[#111827] leading-tight">
             {engine === "bob"
-              ? t("Bob AI 建模", "Bob AI Modeling")
-              : t("Sculta AI 建模", "Sculta AI Modeling")}
+              ? t("Bob 文本建模", "Bob Text Modeling")
+              : t("Sculta 文本建模", "Sculta Text Modeling")}
           </h2>
           <p className="text-[11.5px] text-[#6B7280] mt-0.5 truncate">
             {engine === "bob"
@@ -1530,8 +1550,8 @@ export function AgentPanel({
               type="button"
               onClick={onCollapse}
               className="flex items-center justify-center w-7 h-7 text-[#6B7280] hover:text-[#111827] hover:bg-[#F3F4F6] rounded-md transition-colors shrink-0"
-              title={t("折叠 AI 建模面板", "Collapse AI panel")}
-              aria-label={t("折叠 AI 建模面板", "Collapse AI panel")}
+              title={t("折叠文本建模面板", "Collapse text modeling panel")}
+              aria-label={t("折叠文本建模面板", "Collapse text modeling panel")}
             >
               <QiSidebarLeftClose size={15} optical />
             </button>
@@ -1615,6 +1635,58 @@ export function AgentPanel({
           )}
         </div>
       </div>
+
+      {/* Collapsible Assembly Hierarchy Tree drawer */}
+      {partNames.length > 0 && onReparentPart && (
+        <div className="border-b border-[#E5E7EB] bg-[#FAFAFB] shrink-0">
+          <button
+            type="button"
+            onClick={() => setAssemblyTreeOpen((v) => !v)}
+            className="w-full px-5 h-8 flex items-center justify-between gap-2 text-[11.5px] font-medium text-[#374151] hover:text-[#111827] hover:bg-[#F3F4F6]/80 transition-colors"
+            aria-expanded={assemblyTreeOpen}
+          >
+            <span className="flex items-center gap-1.5 min-w-0">
+              <Qi4CirclesTree size={13} optical className="text-[#0F766E] shrink-0" />
+              <span className="truncate">{t("装配体层级树", "Assembly Hierarchy")}</span>
+              <span className="text-[11px] font-mono text-[#6B7280] tabular-nums shrink-0">
+                {partNames.length}
+              </span>
+            </span>
+            <span className="flex items-center gap-1.5 text-[11px] text-[#6B7280] shrink-0">
+              {Object.keys(assemblyParents).filter((k) => Boolean(parts[k] && parts[assemblyParents[k]])).length > 0 && (
+                <span className="tabular-nums text-[#0F766E]">
+                  {t(
+                    `${Object.keys(assemblyParents).filter((k) => Boolean(parts[k] && parts[assemblyParents[k]])).length} 嵌套`,
+                    `${Object.keys(assemblyParents).filter((k) => Boolean(parts[k] && parts[assemblyParents[k]])).length} nested`,
+                  )}
+                </span>
+              )}
+              {assemblyTreeOpen ? (
+                <QiChevronDown size={13} optical />
+              ) : (
+                <QiChevronRight size={13} optical />
+              )}
+            </span>
+          </button>
+
+          {assemblyTreeOpen && (
+            <div className="px-4 pb-3 pt-1 border-t border-[#EEF0F3] bg-white">
+              <AssemblyTreeView
+                parts={parts}
+                assemblyParents={assemblyParents}
+                selectedPart={selectedPart}
+                unit={unit}
+                compact
+                onSelectPart={onSelectPart}
+                onMentionPart={(partName) => insertMentionPart(partName)}
+                onReparentPart={onReparentPart}
+                onAutoGroup={onAutoGroupAssembly}
+                onFlatten={onFlattenAssembly}
+              />
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Message stream wrapper with auto-hiding overlay scrollbar & left-edge prompt rail */}
       <div
@@ -1728,6 +1800,7 @@ export function AgentPanel({
                         harness={msg.harness}
                         onRollbackCheckpoint={onRollbackCheckpoint}
                         rollbackDisabled={loading}
+                        engine={engine}
                       />
                     )}
                     {(msg.model || typeof msg.elapsedMs === "number") && (
@@ -1770,7 +1843,7 @@ export function AgentPanel({
                 </div>
               )}
               {loading && liveToolTrace.length > 0 && (
-                <ToolTraceList trace={liveToolTrace} defaultExpanded />
+                <ToolTraceList trace={liveToolTrace} defaultExpanded engine={engine} />
               )}
             </div>
           )}
@@ -2019,31 +2092,63 @@ export function AgentPanel({
             </div>
           )}
 
-          {/* Subtle selected-part context hint when a 3D object is selected */}
-          {selectedPart && parts[selectedPart] && !input.includes(`@${selectedPart}`) && (
-            <div className="px-3 pt-2.5 flex items-center justify-between gap-2 text-[11.5px]">
-              <span className="text-[#4B5563] truncate">
-                {t("当前 3D 选中", "Selected part")}{" "}
-                <span className="font-mono font-semibold text-[#0F766E]">@{selectedPart}</span>
-              </span>
-              <div className="flex items-center gap-1 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => insertMentionPart(selectedPart)}
-                  className="px-2 py-0.5 text-[11px] font-medium text-[#0F766E] hover:bg-[#F0FDFA] rounded transition-colors whitespace-nowrap"
-                >
-                  {t("插入引用", "Mention")}
-                </button>
-                {onSelectPart && (
+          {/* Subtle selected-part and thread reference-image context hints */}
+          {((selectedPart && parts[selectedPart] && !input.includes(`@${selectedPart}`)) ||
+            (attachments.length === 0 && threadReferenceImages.length > 0)) && (
+            <div className="px-3 pt-2.5 flex items-center justify-between gap-2 text-[11.5px] flex-wrap">
+              <div className="flex items-center gap-2 min-w-0">
+                {selectedPart && parts[selectedPart] && !input.includes(`@${selectedPart}`) && (
+                  <span className="text-[#4B5563] truncate">
+                    {t("当前 3D 选中", "Selected part")}{" "}
+                    <span className="font-mono font-semibold text-[#0F766E]">@{selectedPart}</span>
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-1 shrink-0 ml-auto">
+                {attachments.length === 0 && threadReferenceImages.length > 0 && (
                   <button
                     type="button"
-                    onClick={() => onSelectPart(null)}
-                    className="p-0.5 text-[#9CA3AF] hover:text-[#4B5563] rounded transition-colors"
-                    aria-label={t("取消选中", "Deselect")}
-                    title={t("取消选中", "Deselect")}
+                    disabled={loading}
+                    onClick={() => {
+                      onAttachmentsChange(threadReferenceImages.slice(0, MAX_IMAGES));
+                      textareaRef.current?.focus();
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-[#0F766E] hover:bg-[#F0FDFA] rounded transition-colors whitespace-nowrap disabled:opacity-40"
+                    title={t(
+                      "将本对话上次上传的参考图片再次附带到当前指令",
+                      "Re-attach the latest reference image(s) from this chat",
+                    )}
                   >
-                    <QiDeleteClose size={12} optical />
+                    <QiSquareImagePlus size={12} optical className="shrink-0" />
+                    <span>
+                      {t(
+                        `引用原图 (${threadReferenceImages.length})`,
+                        `Ref img (${threadReferenceImages.length})`,
+                      )}
+                    </span>
                   </button>
+                )}
+                {selectedPart && parts[selectedPart] && !input.includes(`@${selectedPart}`) && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => insertMentionPart(selectedPart)}
+                      className="px-2 py-0.5 text-[11px] font-medium text-[#0F766E] hover:bg-[#F0FDFA] rounded transition-colors whitespace-nowrap"
+                    >
+                      {t("插入引用", "Mention")}
+                    </button>
+                    {onSelectPart && (
+                      <button
+                        type="button"
+                        onClick={() => onSelectPart(null)}
+                        className="p-0.5 text-[#9CA3AF] hover:text-[#4B5563] rounded transition-colors"
+                        aria-label={t("取消选中", "Deselect")}
+                        title={t("取消选中", "Deselect")}
+                      >
+                        <QiDeleteClose size={12} optical />
+                      </button>
+                    )}
+                  </>
                 )}
               </div>
             </div>

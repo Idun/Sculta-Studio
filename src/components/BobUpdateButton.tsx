@@ -6,9 +6,33 @@ import {
   QiRotateCw,
   QiTriangleWarning,
 } from "qingicon-react";
-import { checkBobUpdate, runBobUpdate } from "../lib/bobApi";
+import { compareSemver } from "../lib/api";
+import { checkBobUpdate, ensureBobUpdate, fetchBobVersion, runBobUpdate } from "../lib/bobApi";
 import { useI18n } from "../lib/i18n";
 import type { BobUpdateResult } from "../types";
+
+const BOB_TARGET_VERSION_KEY = "sculta_studio_bob_target_version";
+
+function readSavedBobTarget(): string {
+  try {
+    return window.localStorage.getItem(BOB_TARGET_VERSION_KEY)?.trim() || "";
+  } catch {
+    return "";
+  }
+}
+
+function saveBobTarget(version: string) {
+  const clean = version.trim().replace(/^v/i, "");
+  if (!clean) return;
+  try {
+    const prev = readSavedBobTarget();
+    if (!prev || compareSemver(clean, prev) > 0) {
+      window.localStorage.setItem(BOB_TARGET_VERSION_KEY, clean);
+    }
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 interface BobUpdateButtonProps {
   currentVersion: string;
@@ -36,6 +60,7 @@ export function BobUpdateButton({
   const [updating, setUpdating] = useState(false);
   const [feedback, setFeedback] = useState<FeedbackState | null>(null);
   const dismissTimerRef = useRef<number | null>(null);
+  const autoRestoreAttemptedRef = useRef(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -84,6 +109,69 @@ export function BobUpdateButton({
 
   useEffect(() => {
     let mounted = true;
+
+    const maybeAutoRestore = (observedVersion: string) => {
+      const savedTarget = readSavedBobTarget();
+      if (
+        !autoRestoreAttemptedRef.current &&
+        savedTarget &&
+        (!observedVersion || compareSemver(savedTarget, observedVersion) > 0)
+      ) {
+        autoRestoreAttemptedRef.current = true;
+        setUpdating(true);
+        showFeedback(
+          {
+            kind: "info",
+            text: t(
+              `检测到重启后 Bob 版本回退（当前 v${observedVersion || "--"}），正在自动恢复至 v${savedTarget}...`,
+              `Bob rolled back after restart (v${observedVersion || "--"}). Restoring to v${savedTarget}...`
+            ),
+          },
+          0
+        );
+        void ensureBobUpdate(savedTarget)
+          .then((result) => {
+            if (!mounted) return;
+            saveBobTarget(result.currentVersion);
+            setDisplayVersion(result.currentVersion);
+            setLatestVersion(result.latestVersion);
+            setUpdateAvailable(
+              Boolean(result.latestVersion && compareSemver(result.latestVersion, result.currentVersion) > 0)
+            );
+            onVersionChange?.(result.currentVersion);
+            onUpdated?.(result);
+            showFeedback(
+              {
+                kind: "success",
+                text: t(
+                  `已自动恢复 Bob 至 v${result.currentVersion}`,
+                  `Automatically restored Bob to v${result.currentVersion}`
+                ),
+              },
+              5500
+            );
+          })
+          .catch((err) => {
+            if (!mounted) return;
+            showFeedback(
+              {
+                kind: "error",
+                text:
+                  err instanceof Error
+                    ? err.message
+                    : t("自动恢复 Bob 版本失败，请手动点击更新。", "Failed to auto-restore Bob version."),
+              },
+              6500
+            );
+          })
+          .finally(() => {
+            if (mounted) setUpdating(false);
+          });
+      } else if (observedVersion) {
+        saveBobTarget(observedVersion);
+      }
+    };
+
     checkBobUpdate(false)
       .then((info) => {
         if (!mounted) return;
@@ -93,9 +181,23 @@ export function BobUpdateButton({
         }
         setLatestVersion(info.latestVersion);
         setUpdateAvailable(Boolean(info.updateAvailable));
+        maybeAutoRestore(info.currentVersion || "");
       })
       .catch(() => {
-        // Silent on boot check
+        // Fallback to local version endpoint so auto-restore works even if GitHub check fails
+        void fetchBobVersion()
+          .then((local) => {
+            if (!mounted) return;
+            const localVer = local.version || "";
+            if (localVer) {
+              setDisplayVersion(localVer);
+              onVersionChange?.(localVer);
+            }
+            maybeAutoRestore(localVer);
+          })
+          .catch(() => {
+            // Silent on boot check
+          });
       });
     return () => {
       mounted = false;
@@ -145,6 +247,7 @@ export function BobUpdateButton({
       );
 
       const result = await runBobUpdate();
+      saveBobTarget(result.currentVersion);
       setDisplayVersion(result.currentVersion);
       setLatestVersion(result.latestVersion);
       setUpdateAvailable(false);

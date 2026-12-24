@@ -35,6 +35,8 @@ import {
   QiArrowCornerUpLeft,
   QiArrowCornerUpRight,
   QiMotion,
+  QiMagnet,
+  QiRuler,
 } from "qingicon-react";
 import { buildExportUrl } from "../lib/api";
 import { isEnglishLocale, useI18n } from "../lib/i18n";
@@ -50,10 +52,20 @@ import {
 } from "./OrientationGizmo";
 import { ModelingProgressBar } from "./ModelingProgressBar";
 import {
+  DEFAULT_DEPTH_MAP_SETTINGS,
   MaterialPresetPanel,
+  type DepthMapSettings,
   type MaterialPresetDef,
   type PartMaterialOverride,
 } from "./MaterialPresetPanel";
+import {
+  applyStylizedShader,
+  getEdgeStyleForMode,
+  getExtraStyleWeights,
+  getStyleWeights,
+  getSweepColorForMode,
+  type StylizedUniforms,
+} from "../lib/stylizedMaterials";
 import type {
   ModelingProgressState,
   RenderView,
@@ -76,6 +88,7 @@ export interface PartTransformPayload {
 export interface ViewportActions {
   applyLocalTransform: (partNames: string[], transform: PartTransformPayload) => boolean;
   skipGlbReloadForRevision: (revision: number) => void;
+  captureThumbnail: () => string | null;
 }
 
 type GizmoTransformMode = "translate" | "rotate" | "scale";
@@ -133,6 +146,22 @@ const VIEW_LABELS: Array<{ id: RenderView; label: string; labelEn: string }> = [
   { id: "left", label: "左视", labelEn: "Left" },
 ];
 
+const QUICK_CAMERA_VIEWS: Array<{
+  id: GizmoViewId;
+  label: string;
+  labelEn: string;
+  title: string;
+  titleEn: string;
+}> = [
+  { id: "iso", label: "透视", labelEn: "Persp", title: "透视视图", titleEn: "Perspective view" },
+  { id: "front", label: "正视", labelEn: "Front", title: "正视图", titleEn: "Front view" },
+  { id: "back", label: "后视", labelEn: "Back", title: "后视图", titleEn: "Back view" },
+  { id: "left", label: "左视", labelEn: "Left", title: "左视图", titleEn: "Left view" },
+  { id: "right", label: "右视", labelEn: "Right", title: "右视图", titleEn: "Right view" },
+  { id: "top", label: "俯视", labelEn: "Top", title: "俯视图", titleEn: "Top view" },
+  { id: "bottom", label: "仰视", labelEn: "Bottom", title: "仰视图", titleEn: "Bottom view" },
+];
+
 const STEP_PRESETS_BY_UNIT: Record<string, number[]> = {
   mm: [0.1, 0.5, 1, 2, 5, 10, 50, 100, 500, 1000],
   cm: [0.05, 0.1, 0.5, 1, 2, 5, 10, 50],
@@ -186,6 +215,35 @@ function isDefaultUncoloredMaterial(mat: THREE.Material): boolean {
   return name === "" || /^default$/i.test(name);
 }
 
+interface MaterialTransitionState {
+  active: boolean;
+  reverting: boolean;
+  targetKey: string;
+  currColor: THREE.Color;
+  targetColor: THREE.Color;
+  currMetalness: number;
+  targetMetalness: number;
+  currRoughness: number;
+  targetRoughness: number;
+  currOpacity: number;
+  targetOpacity: number;
+  currEnvIntensity: number;
+  targetEnvIntensity: number;
+  currStyle: THREE.Vector3;
+  targetStyle: THREE.Vector3;
+  currExtraStyle: THREE.Vector2;
+  targetExtraStyle: THREE.Vector2;
+  currEdgeColor: THREE.Color;
+  targetEdgeColor: THREE.Color;
+  currEdgeOpacity: number;
+  targetEdgeOpacity: number;
+  sweepProgress: number;
+  sweepActive: boolean;
+  sweepColor: THREE.Color;
+  boundsMinY: number;
+  boundsSpanY: number;
+}
+
 interface MeshMaterialEntry {
   mesh: THREE.Mesh;
   partName: string | null;
@@ -193,9 +251,18 @@ interface MeshMaterialEntry {
   cadMats: THREE.Material[];
   customMats?: THREE.Material[];
   customKey?: string;
+  transition?: MaterialTransitionState;
   isArray: boolean;
   hasDefaultMat: boolean;
 }
+
+const _STUDIO_KEY_LIGHT_DIR = new THREE.Vector3(8, 12, 7).normalize();
+const _tmpMatKeyDirView = new THREE.Vector3();
+const _tmpDepthBox = new THREE.Box3();
+const _tmpDepthCorner = new THREE.Vector3();
+const _tmpDepthMV = new THREE.Matrix4();
+const _tmpMatWorldBox = new THREE.Box3();
+const _DEFAULT_EDGE_COLOR = new THREE.Color("#475569");
 
 interface LoadedModelMetrics {
   root: THREE.Object3D;
@@ -303,6 +370,8 @@ export function Viewport3D({
   const transformModeRef = useRef<GizmoTransformMode | null>(null);
   const skipGlbReloadRevisionsRef = useRef<Set<number>>(new Set());
   const prevGlbSourceKeyRef = useRef<"sculta" | "bob" | null>(null);
+  const partColorModeRef = useRef(false);
+  const lastMatFrameMsRef = useRef<number>(performance.now());
   const previewThrottleTimerRef = useRef<number | null>(null);
   const pendingPreviewArgsRef = useRef<{
     names: string[] | null;
@@ -312,9 +381,11 @@ export function Viewport3D({
   const [wireframe, setWireframe] = useState(false);
   const [showEdges, setShowEdges] = useState(true);
   const [partColorMode, setPartColorMode] = useState(false);
+  partColorModeRef.current = partColorMode;
   const [showGrid, setShowGrid] = useState(true);
   const [showAxes, setShowAxes] = useState(false);
   const [projectionMode, setProjectionMode] = useState<"perspective" | "orthographic">("perspective");
+  const [activeCameraView, setActiveCameraView] = useState<GizmoViewId | null>("iso");
   const [animOpen, setAnimOpen] = useState(false);
   const [animSource, setAnimSource] = useState<AnimationSourceId>("spec");
   const [animPlaying, setAnimPlaying] = useState(false);
@@ -332,10 +403,49 @@ export function Viewport3D({
   const [stepOpen, setStepOpen] = useState(false);
   const [partsOpen, setPartsOpen] = useState(false);
   const [materialOpen, setMaterialOpen] = useState(false);
+  const [leftRailHovered, setLeftRailHovered] = useState(false);
+  const leftRailLeaveTimerRef = useRef<number | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
+
+  useEffect(() => {
+    return () => {
+      if (leftRailLeaveTimerRef.current !== null) {
+        window.clearTimeout(leftRailLeaveTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleLeftRailEnter = () => {
+    if (leftRailLeaveTimerRef.current !== null) {
+      window.clearTimeout(leftRailLeaveTimerRef.current);
+      leftRailLeaveTimerRef.current = null;
+    }
+    setLeftRailHovered(true);
+  };
+
+  const handleLeftRailLeave = () => {
+    if (leftRailLeaveTimerRef.current !== null) {
+      window.clearTimeout(leftRailLeaveTimerRef.current);
+    }
+    leftRailLeaveTimerRef.current = window.setTimeout(() => {
+      setLeftRailHovered(false);
+      leftRailLeaveTimerRef.current = null;
+    }, 140);
+  };
+
+  const leftRailExpanded =
+    leftRailHovered || materialOpen || stepOpen || alignOpen || partsOpen;
   const [partMaterialOverrides, setPartMaterialOverrides] = useState<
     Record<string, PartMaterialOverride>
   >({});
+  const [depthSettings, setDepthSettings] = useState<DepthMapSettings>(DEFAULT_DEPTH_MAP_SETTINGS);
+  const [depthAutoRange, setDepthAutoRange] = useState<{ near: number; far: number } | null>(null);
+  const depthSettingsRef = useRef<DepthMapSettings>(DEFAULT_DEPTH_MAP_SETTINGS);
+  const depthAutoRangeRef = useRef<{ near: number; far: number } | null>(null);
+  const lastDepthRangeSyncMsRef = useRef(0);
+  useEffect(() => {
+    depthSettingsRef.current = depthSettings;
+  }, [depthSettings]);
   const [transformOpen, setTransformOpen] = useState(false);
   const [transformMode, setTransformMode] = useState<GizmoTransformMode | null>(null);
   const [dragHudText, setDragHudText] = useState<string | null>(null);
@@ -1329,6 +1439,7 @@ export function Viewport3D({
   };
 
   const animateCameraToView = (view: GizmoViewId) => {
+    setActiveCameraView(view);
     const camera = cameraRef.current;
     const persp = perspCameraRef.current;
     const controls = controlsRef.current;
@@ -1741,6 +1852,46 @@ export function Viewport3D({
             const first = skipGlbReloadRevisionsRef.current.values().next().value;
             if (typeof first === "number") skipGlbReloadRevisionsRef.current.delete(first);
           }
+        }
+      },
+      captureThumbnail: () => {
+        const renderer = rendererRef.current;
+        const scene = sceneRef.current;
+        const camera = cameraRef.current;
+        const group = modelGroupRef.current;
+        if (!renderer || !scene || !camera || !group || group.children.length === 0) {
+          return null;
+        }
+        try {
+          renderer.render(scene, camera);
+          const srcCanvas = renderer.domElement;
+          if (!srcCanvas.width || !srcCanvas.height) return null;
+          const outW = 320;
+          const outH = 200;
+          const off = document.createElement("canvas");
+          off.width = outW;
+          off.height = outH;
+          const ctx = off.getContext("2d");
+          if (!ctx) return null;
+          ctx.fillStyle = "#EEF1F5";
+          ctx.fillRect(0, 0, outW, outH);
+          const srcRatio = srcCanvas.width / srcCanvas.height;
+          const dstRatio = outW / outH;
+          let sx = 0;
+          let sy = 0;
+          let sw = srcCanvas.width;
+          let sh = srcCanvas.height;
+          if (srcRatio > dstRatio) {
+            sw = srcCanvas.height * dstRatio;
+            sx = (srcCanvas.width - sw) * 0.5;
+          } else {
+            sh = srcCanvas.width / dstRatio;
+            sy = (srcCanvas.height - sh) * 0.5;
+          }
+          ctx.drawImage(srcCanvas, sx, sy, sw, sh, 0, 0, outW, outH);
+          return off.toDataURL("image/jpeg", 0.78);
+        } catch {
+          return null;
         }
       },
     };
@@ -2651,6 +2802,290 @@ export function Viewport3D({
           activeCam.updateProjectionMatrix();
         }
       }
+
+      // Advance smooth material & stylized NPR / 2D Anime / Hand-Drawn transitions
+      const matNow = performance.now();
+      const matDt = Math.min(Math.max((matNow - lastMatFrameMsRef.current) / 1000, 0.001), 0.05);
+      lastMatFrameMsRef.current = matNow;
+      const matAlpha = 1 - Math.exp(-8.5 * matDt);
+      activeCam.updateMatrixWorld();
+      _tmpMatKeyDirView
+        .copy(_STUDIO_KEY_LIGHT_DIR)
+        .transformDirection(activeCam.matrixWorldInverse)
+        .normalize();
+
+      const entries = meshMaterialEntriesRef.current;
+      if (entries.length > 0) {
+        const useCadFallback = partColorModeRef.current;
+
+        // Compute tight camera-relative depth bounds from every visible mesh's bounding box corners
+        let needsDepthBounds = false;
+        for (let i = 0; i < entries.length; i += 1) {
+          const trCheck = entries[i].transition;
+          if (trCheck && (trCheck.currExtraStyle.y > 0.001 || trCheck.targetExtraStyle.y > 0.001)) {
+            needsDepthBounds = true;
+            break;
+          }
+        }
+        let depthNear = 0.5;
+        let depthFar = 10;
+        if (needsDepthBounds && modelGroupRef.current && modelGroupRef.current.children.length > 0) {
+          modelGroupRef.current.updateWorldMatrix(true, true);
+          let minD = Infinity;
+          let maxD = -Infinity;
+          for (let i = 0; i < entries.length; i += 1) {
+            const mesh = entries[i].mesh;
+            if (!mesh.visible) continue;
+            const geom = mesh.geometry;
+            if (!geom.boundingBox) geom.computeBoundingBox();
+            const bb = geom.boundingBox;
+            if (!bb) continue;
+            _tmpDepthMV.multiplyMatrices(activeCam.matrixWorldInverse, mesh.matrixWorld);
+            const xs = [bb.min.x, bb.max.x];
+            const ys = [bb.min.y, bb.max.y];
+            const zs = [bb.min.z, bb.max.z];
+            for (let ix = 0; ix < 2; ix += 1) {
+              for (let iy = 0; iy < 2; iy += 1) {
+                for (let iz = 0; iz < 2; iz += 1) {
+                  _tmpDepthCorner.set(xs[ix], ys[iy], zs[iz]).applyMatrix4(_tmpDepthMV);
+                  const d = -_tmpDepthCorner.z;
+                  if (d < minD) minD = d;
+                  if (d > maxD) maxD = d;
+                }
+              }
+            }
+          }
+          if (Number.isFinite(minD) && Number.isFinite(maxD) && maxD > minD) {
+            depthNear = Math.max(0.01, minD);
+            depthFar = Math.max(depthNear + 0.01, maxD);
+          } else {
+            _tmpDepthBox.setFromObject(modelGroupRef.current);
+            if (!_tmpDepthBox.isEmpty()) {
+              const xs = [_tmpDepthBox.min.x, _tmpDepthBox.max.x];
+              const ys = [_tmpDepthBox.min.y, _tmpDepthBox.max.y];
+              const zs = [_tmpDepthBox.min.z, _tmpDepthBox.max.z];
+              minD = Infinity;
+              maxD = -Infinity;
+              for (let ix = 0; ix < 2; ix += 1) {
+                for (let iy = 0; iy < 2; iy += 1) {
+                  for (let iz = 0; iz < 2; iz += 1) {
+                    _tmpDepthCorner.set(xs[ix], ys[iy], zs[iz]).applyMatrix4(activeCam.matrixWorldInverse);
+                    const d = -_tmpDepthCorner.z;
+                    if (d < minD) minD = d;
+                    if (d > maxD) maxD = d;
+                  }
+                }
+              }
+              if (Number.isFinite(minD) && Number.isFinite(maxD) && maxD > minD) {
+                depthNear = Math.max(0.01, minD);
+                depthFar = Math.max(depthNear + 0.01, maxD);
+              }
+            }
+          }
+          // Save raw tight auto-fit bounds and apply user's Near/Far clip offsets
+          const autoNear = depthNear;
+          const autoFar = depthFar;
+          const prevAuto = depthAutoRangeRef.current;
+          if (
+            !prevAuto ||
+            Math.abs(prevAuto.near - autoNear) > 0.005 ||
+            Math.abs(prevAuto.far - autoFar) > 0.005
+          ) {
+            depthAutoRangeRef.current = { near: autoNear, far: autoFar };
+            if (matNow - lastDepthRangeSyncMsRef.current > 180) {
+              lastDepthRangeSyncMsRef.current = matNow;
+              setDepthAutoRange({ near: autoNear, far: autoFar });
+            }
+          }
+          const ds = depthSettingsRef.current;
+          const autoSpan = Math.max(autoFar - autoNear, 0.01);
+          depthNear = Math.max(0.01, autoNear + ds.nearOffset * autoSpan);
+          depthFar = Math.max(depthNear + 0.01, autoNear + ds.farOffset * autoSpan);
+        }
+
+        const invertTarget = depthSettingsRef.current.invert ? 1 : 0;
+        const invertAlpha = Math.min(1, matDt * 12);
+
+        for (let i = 0; i < entries.length; i += 1) {
+          const entry = entries[i];
+          const customMats = entry.customMats;
+          if (!customMats) continue;
+
+          const tr = entry.transition;
+          const styleWeightSum = tr
+            ? tr.currStyle.x +
+              tr.currStyle.y +
+              tr.currStyle.z +
+              tr.currExtraStyle.x +
+              tr.currExtraStyle.y
+            : 0;
+
+          if (!tr || !tr.active) {
+            if (styleWeightSum > 0.001) {
+              for (let j = 0; j < customMats.length; j += 1) {
+                const u = customMats[j].userData.stylizedUniforms as StylizedUniforms | undefined;
+                if (u) {
+                  u.uKeyDirView.value.copy(_tmpMatKeyDirView);
+                  if (Math.abs(u.uToneInvert.value - invertTarget) > 0.002) {
+                    u.uToneInvert.value = THREE.MathUtils.lerp(
+                      u.uToneInvert.value,
+                      invertTarget,
+                      invertAlpha,
+                    );
+                  } else {
+                    u.uToneInvert.value = invertTarget;
+                  }
+                  if (needsDepthBounds) {
+                    u.uDepthNear.value = depthNear;
+                    u.uDepthFar.value = depthFar;
+                  }
+                }
+              }
+            }
+            continue;
+          }
+
+          tr.currColor.lerp(tr.targetColor, matAlpha);
+          tr.currMetalness = THREE.MathUtils.lerp(tr.currMetalness, tr.targetMetalness, matAlpha);
+          tr.currRoughness = THREE.MathUtils.lerp(tr.currRoughness, tr.targetRoughness, matAlpha);
+          tr.currOpacity = THREE.MathUtils.lerp(tr.currOpacity, tr.targetOpacity, matAlpha);
+          tr.currEnvIntensity = THREE.MathUtils.lerp(
+            tr.currEnvIntensity,
+            tr.targetEnvIntensity,
+            matAlpha,
+          );
+          tr.currStyle.lerp(tr.targetStyle, matAlpha);
+          tr.currExtraStyle.lerp(tr.targetExtraStyle, matAlpha);
+          tr.currEdgeColor.lerp(tr.targetEdgeColor, matAlpha);
+          tr.currEdgeOpacity = THREE.MathUtils.lerp(
+            tr.currEdgeOpacity,
+            tr.targetEdgeOpacity,
+            matAlpha,
+          );
+
+          if (tr.sweepActive) {
+            tr.sweepProgress = Math.min(1, tr.sweepProgress + matDt / 0.56);
+            if (tr.sweepProgress >= 1) {
+              tr.sweepActive = false;
+            }
+          }
+
+          const colorDist =
+            Math.abs(tr.currColor.r - tr.targetColor.r) +
+            Math.abs(tr.currColor.g - tr.targetColor.g) +
+            Math.abs(tr.currColor.b - tr.targetColor.b);
+          const styleDist =
+            Math.abs(tr.currStyle.x - tr.targetStyle.x) +
+            Math.abs(tr.currStyle.y - tr.targetStyle.y) +
+            Math.abs(tr.currStyle.z - tr.targetStyle.z) +
+            Math.abs(tr.currExtraStyle.x - tr.targetExtraStyle.x) +
+            Math.abs(tr.currExtraStyle.y - tr.targetExtraStyle.y);
+          const scalarDist =
+            Math.abs(tr.currMetalness - tr.targetMetalness) +
+            Math.abs(tr.currRoughness - tr.targetRoughness) +
+            Math.abs(tr.currOpacity - tr.targetOpacity);
+
+          const settled =
+            colorDist < 0.004 &&
+            styleDist < 0.004 &&
+            scalarDist < 0.004 &&
+            !tr.sweepActive;
+
+          if (settled) {
+            tr.currColor.copy(tr.targetColor);
+            tr.currMetalness = tr.targetMetalness;
+            tr.currRoughness = tr.targetRoughness;
+            tr.currOpacity = tr.targetOpacity;
+            tr.currEnvIntensity = tr.targetEnvIntensity;
+            tr.currStyle.copy(tr.targetStyle);
+            tr.currExtraStyle.copy(tr.targetExtraStyle);
+            tr.currEdgeColor.copy(tr.targetEdgeColor);
+            tr.currEdgeOpacity = tr.targetEdgeOpacity;
+            tr.active = false;
+          }
+
+          const wantsTransparent = tr.currOpacity < 0.992;
+          for (let j = 0; j < customMats.length; j += 1) {
+            const m = customMats[j];
+            if (m instanceof THREE.MeshStandardMaterial) {
+              m.color.copy(tr.currColor);
+              m.metalness = tr.currMetalness;
+              m.roughness = tr.currRoughness;
+              m.opacity = tr.currOpacity;
+              m.envMapIntensity = tr.currEnvIntensity;
+              if (m.transparent !== wantsTransparent) {
+                m.transparent = wantsTransparent;
+                m.depthWrite = !wantsTransparent;
+                m.needsUpdate = true;
+              }
+              const u = m.userData.stylizedUniforms as StylizedUniforms | undefined;
+              if (u) {
+                u.uStyleWeights.value.copy(tr.currStyle);
+                u.uExtraStyleWeights.value.copy(tr.currExtraStyle);
+                u.uDepthNear.value = depthNear;
+                u.uDepthFar.value = depthFar;
+                u.uToneInvert.value = THREE.MathUtils.lerp(
+                  u.uToneInvert.value,
+                  invertTarget,
+                  invertAlpha,
+                );
+                u.uBaseColor.value.copy(tr.currColor);
+                u.uKeyDirView.value.copy(_tmpMatKeyDirView);
+                u.uSweepProgress.value = tr.sweepProgress;
+                u.uSweepActive.value = tr.sweepActive ? 1 : 0;
+                u.uSweepColor.value.copy(tr.sweepColor);
+                u.uModelBoundsMinY.value = tr.boundsMinY;
+                u.uModelBoundsSpanY.value = tr.boundsSpanY;
+              }
+            }
+          }
+
+          // Smoothly blend crease edge lines to match PBR / NPR / 2D Anime / Sketch ink
+          if (entry.partName) {
+            const edges = featureEdgesRef.current;
+            for (let k = 0; k < edges.length; k += 1) {
+              const edge = edges[k];
+              if (edge.userData.scultaPartName !== entry.partName) continue;
+              const lineMat = edge.material;
+              if (lineMat instanceof THREE.LineBasicMaterial) {
+                lineMat.color.copy(tr.currEdgeColor);
+                lineMat.opacity = tr.currEdgeOpacity;
+                lineMat.transparent = true;
+              }
+            }
+          }
+
+          if (settled && tr.reverting) {
+            const fallbackMats =
+              useCadFallback || entry.hasDefaultMat ? entry.cadMats : entry.origMats;
+            entry.mesh.material = entry.isArray ? fallbackMats : fallbackMats[0];
+            for (let j = 0; j < customMats.length; j += 1) {
+              customMats[j].dispose();
+            }
+            entry.customMats = undefined;
+            entry.customKey = undefined;
+            entry.transition = undefined;
+            if (entry.partName) {
+              const edges = featureEdgesRef.current;
+              for (let k = 0; k < edges.length; k += 1) {
+                const edge = edges[k];
+                if (edge.userData.scultaPartName !== entry.partName) continue;
+                const lineMat = edge.material;
+                if (lineMat instanceof THREE.LineBasicMaterial) {
+                  lineMat.color.copy(
+                    (edge.userData.baseColor as THREE.Color | undefined) ?? _DEFAULT_EDGE_COLOR,
+                  );
+                  lineMat.opacity =
+                    typeof edge.userData.baseOpacity === "number"
+                      ? edge.userData.baseOpacity
+                      : 0.34;
+                }
+              }
+            }
+          }
+        }
+      }
+
       renderer.render(scene, activeCam);
     };
     renderLoop();
@@ -2774,57 +3209,213 @@ export function Viewport3D({
     }
   }, [alignBottom, centerOrigin, snapToGrid, effectiveGridStep, modelLoadTick]);
 
-  // Switch between custom material overrides, original materials, and CAD part coloring mode
+  // Switch between custom material overrides (PBR + NPR/Anime/Sketch), original materials, and CAD part coloring mode
   useEffect(() => {
+    const group = modelGroupRef.current;
+    let modelMinY = 0;
+    let modelSpanY = 1;
+    if (group && group.children.length > 0) {
+      _tmpMatWorldBox.setFromObject(group);
+      if (!_tmpMatWorldBox.isEmpty()) {
+        modelMinY = _tmpMatWorldBox.min.y;
+        modelSpanY = Math.max(_tmpMatWorldBox.max.y - _tmpMatWorldBox.min.y, 0.01);
+      }
+    }
+
     for (const entry of meshMaterialEntriesRef.current) {
       const override = entry.partName ? partMaterialOverrides[entry.partName] : undefined;
-      let targetMats: THREE.Material[];
+      const baseFallbackMats =
+        partColorMode || entry.hasDefaultMat ? entry.cadMats : entry.origMats;
+      const firstBase = baseFallbackMats[0] as THREE.MeshStandardMaterial | undefined;
+
+      // Capture original edge line color/opacity once per edge
+      if (entry.partName) {
+        for (const edge of featureEdgesRef.current) {
+          if (edge.userData.scultaPartName !== entry.partName) continue;
+          if (edge.material instanceof THREE.LineBasicMaterial && !edge.userData.baseColor) {
+            edge.userData.baseColor = edge.material.color.clone();
+            edge.userData.baseOpacity = edge.material.opacity;
+          }
+        }
+      }
+
       if (override) {
-        const nextKey = `${override.color}|${override.metalness}|${override.roughness}|${override.opacity}`;
-        if (!entry.customMats || entry.customKey !== nextKey) {
-          if (entry.customMats) {
-            for (const oldMat of entry.customMats) {
-              oldMat.dispose();
+        const styleMode = override.styleMode ?? "pbr";
+        const isGrayscale = styleMode === "grayscale";
+        const nextKey = `${styleMode}|${override.color}|${override.metalness}|${override.roughness}|${override.opacity}`;
+        const [swX, swY, swZ] = getStyleWeights(styleMode);
+        const [ewX, ewY] = getExtraStyleWeights(styleMode);
+        const edgeStyle = getEdgeStyleForMode(styleMode);
+        const sweepHex = getSweepColorForMode(styleMode);
+        // Preserve each part's real albedo & PBR shading in grayscale mode so tonal contrast stays accurate
+        const targetColor = isGrayscale
+          ? firstBase?.color?.clone() ?? new THREE.Color("#C8CFD6")
+          : new THREE.Color(override.color);
+        const targetMetal = isGrayscale ? (firstBase?.metalness ?? 0.14) : override.metalness;
+        const targetRough = isGrayscale ? (firstBase?.roughness ?? 0.56) : override.roughness;
+        const targetOpacity = isGrayscale ? (firstBase?.opacity ?? 1) : override.opacity;
+        const targetEnv = isGrayscale
+          ? (firstBase?.envMapIntensity ?? 0.72)
+          : styleMode !== "pbr"
+            ? 0.14
+            : override.metalness > 0.5
+              ? 1.0
+              : 0.72;
+
+        // Allocate patched MeshStandardMaterial pool ONCE per mesh so switching
+        // presets never causes shader recompilation hitches or hard pops.
+        if (!entry.customMats) {
+          const startColor = firstBase?.color?.clone() ?? new THREE.Color("#C8CFD6");
+          const startMetal = firstBase?.metalness ?? 0.14;
+          const startRough = firstBase?.roughness ?? 0.56;
+          const startOpacity = firstBase?.opacity ?? 1;
+          const startEnv = firstBase?.envMapIntensity ?? 0.72;
+          const startEdge = _DEFAULT_EDGE_COLOR.clone();
+          let startEdgeOpacity = 0.34;
+          if (entry.partName) {
+            const matchEdge = featureEdgesRef.current.find(
+              (ed) => ed.userData.scultaPartName === entry.partName,
+            );
+            if (matchEdge && matchEdge.material instanceof THREE.LineBasicMaterial) {
+              startEdge.copy(matchEdge.material.color);
+              startEdgeOpacity = matchEdge.material.opacity;
             }
           }
-          const isTransparent = override.opacity < 0.99;
+
           entry.customMats = entry.origMats.map((m) => {
             if (m instanceof THREE.MeshStandardMaterial) {
               const cloned = m.clone();
-              cloned.color.set(override.color);
-              cloned.metalness = override.metalness;
-              cloned.roughness = override.roughness;
-              cloned.opacity = override.opacity;
-              cloned.transparent = isTransparent;
-              cloned.depthWrite = !isTransparent;
-              cloned.envMapIntensity = override.metalness > 0.5 ? 1.0 : 0.72;
+              cloned.color.copy(startColor);
+              cloned.metalness = startMetal;
+              cloned.roughness = startRough;
+              cloned.opacity = startOpacity;
+              cloned.transparent = startOpacity < 0.992;
+              cloned.depthWrite = startOpacity >= 0.992;
+              cloned.envMapIntensity = startEnv;
               cloned.wireframe = wireframe;
-              cloned.needsUpdate = true;
+              const u = applyStylizedShader(cloned);
+              u.uBaseColor.value.copy(startColor);
+              u.uModelBoundsMinY.value = modelMinY;
+              u.uModelBoundsSpanY.value = modelSpanY;
               return cloned;
             }
             return m.clone();
           });
+
+          entry.transition = {
+            active: true,
+            reverting: false,
+            targetKey: nextKey,
+            currColor: startColor,
+            targetColor,
+            currMetalness: startMetal,
+            targetMetalness: targetMetal,
+            currRoughness: startRough,
+            targetRoughness: targetRough,
+            currOpacity: startOpacity,
+            targetOpacity,
+            currEnvIntensity: startEnv,
+            targetEnvIntensity: targetEnv,
+            currStyle: new THREE.Vector3(0, 0, 0),
+            targetStyle: new THREE.Vector3(swX, swY, swZ),
+            currExtraStyle: new THREE.Vector2(0, 0),
+            targetExtraStyle: new THREE.Vector2(ewX, ewY),
+            currEdgeColor: startEdge,
+            targetEdgeColor: new THREE.Color(edgeStyle.color),
+            currEdgeOpacity: startEdgeOpacity,
+            targetEdgeOpacity: edgeStyle.opacity,
+            sweepProgress: 0,
+            sweepActive: true,
+            sweepColor: new THREE.Color(sweepHex),
+            boundsMinY: modelMinY,
+            boundsSpanY: modelSpanY,
+          };
           entry.customKey = nextKey;
-        }
-        targetMats = entry.customMats;
-      } else {
-        if (entry.customMats) {
-          for (const oldMat of entry.customMats) {
-            oldMat.dispose();
+          entry.mesh.material = entry.isArray ? entry.customMats : entry.customMats[0];
+        } else if (entry.customKey !== nextKey && entry.transition) {
+          const prevStyleSum =
+            entry.transition.targetStyle.x +
+            entry.transition.targetStyle.y +
+            entry.transition.targetStyle.z +
+            entry.transition.targetExtraStyle.x +
+            entry.transition.targetExtraStyle.y;
+          const nextStyleSum = swX + swY + swZ + ewX + ewY;
+          const styleChanged =
+            Math.abs(entry.transition.targetStyle.x - swX) > 0.01 ||
+            Math.abs(entry.transition.targetStyle.y - swY) > 0.01 ||
+            Math.abs(entry.transition.targetStyle.z - swZ) > 0.01 ||
+            Math.abs(entry.transition.targetExtraStyle.x - ewX) > 0.01 ||
+            Math.abs(entry.transition.targetExtraStyle.y - ewY) > 0.01;
+          const triggerSweep = styleChanged || prevStyleSum !== nextStyleSum || entry.transition.reverting;
+
+          entry.transition.active = true;
+          entry.transition.reverting = false;
+          entry.transition.targetKey = nextKey;
+          entry.transition.targetColor.copy(targetColor);
+          entry.transition.targetMetalness = targetMetal;
+          entry.transition.targetRoughness = targetRough;
+          entry.transition.targetOpacity = targetOpacity;
+          entry.transition.targetEnvIntensity = targetEnv;
+          entry.transition.targetStyle.set(swX, swY, swZ);
+          entry.transition.targetExtraStyle.set(ewX, ewY);
+          entry.transition.targetEdgeColor.set(edgeStyle.color);
+          entry.transition.targetEdgeOpacity = edgeStyle.opacity;
+          entry.transition.boundsMinY = modelMinY;
+          entry.transition.boundsSpanY = modelSpanY;
+          if (triggerSweep) {
+            entry.transition.sweepProgress = 0;
+            entry.transition.sweepActive = true;
+            entry.transition.sweepColor.set(sweepHex);
           }
-          entry.customMats = undefined;
-          entry.customKey = undefined;
+          entry.customKey = nextKey;
+          entry.mesh.material = entry.isArray ? entry.customMats : entry.customMats[0];
         }
-        targetMats = partColorMode || entry.hasDefaultMat ? entry.cadMats : entry.origMats;
-      }
-      for (const m of targetMats) {
-        if ("wireframe" in m) {
-          (m as THREE.MeshStandardMaterial).wireframe = wireframe;
-          m.needsUpdate = true;
+
+        for (const m of entry.customMats) {
+          if ("wireframe" in m) {
+            (m as THREE.MeshStandardMaterial).wireframe = wireframe;
+          }
         }
+      } else if (entry.customMats && entry.transition) {
+        // Smoothly fade back to the base PBR/CAD material before disposing customMats
+        const matchEdge = entry.partName
+          ? featureEdgesRef.current.find((ed) => ed.userData.scultaPartName === entry.partName)
+          : undefined;
+        const baseEdgeCol =
+          (matchEdge?.userData.baseColor as THREE.Color | undefined) ?? _DEFAULT_EDGE_COLOR;
+        const baseEdgeOpacity =
+          typeof matchEdge?.userData.baseOpacity === "number"
+            ? matchEdge.userData.baseOpacity
+            : 0.34;
+        entry.transition.active = true;
+        entry.transition.reverting = true;
+        entry.transition.targetKey = "__default__";
+        entry.transition.targetColor.copy(firstBase?.color ?? new THREE.Color("#C8CFD6"));
+        entry.transition.targetMetalness = firstBase?.metalness ?? 0.14;
+        entry.transition.targetRoughness = firstBase?.roughness ?? 0.56;
+        entry.transition.targetOpacity = firstBase?.opacity ?? 1;
+        entry.transition.targetEnvIntensity = firstBase?.envMapIntensity ?? 0.72;
+        entry.transition.targetStyle.set(0, 0, 0);
+        entry.transition.targetExtraStyle.set(0, 0);
+        entry.transition.targetEdgeColor.copy(baseEdgeCol);
+        entry.transition.targetEdgeOpacity = baseEdgeOpacity;
+        entry.transition.sweepProgress = 0;
+        entry.transition.sweepActive = true;
+        entry.transition.sweepColor.set("#E2E8F0");
+        entry.transition.boundsMinY = modelMinY;
+        entry.transition.boundsSpanY = modelSpanY;
+        entry.customKey = "__default__";
+      } else {
+        for (const m of baseFallbackMats) {
+          if ("wireframe" in m) {
+            (m as THREE.MeshStandardMaterial).wireframe = wireframe;
+            m.needsUpdate = true;
+          }
+        }
+        entry.mesh.material = entry.isArray ? baseFallbackMats : baseFallbackMats[0];
       }
-      entry.mesh.material = entry.isArray ? targetMats : targetMats[0];
     }
+    lastMatFrameMsRef.current = performance.now();
   }, [partColorMode, wireframe, partMaterialOverrides, modelLoadTick]);
 
   // Apply local viewport hide/show visibility on meshes & CAD feature edge lines
@@ -3589,11 +4180,16 @@ export function Viewport3D({
 
   const handleApplyMaterialPreset = (preset: MaterialPresetDef) => {
     if (materialTargetParts.length === 0) return;
+    if (preset.id === "original_color") {
+      handleResetTargetMaterial();
+      return;
+    }
     setPartMaterialOverrides((prev) => {
       const next = { ...prev };
       for (const name of materialTargetParts) {
         next[name] = {
           presetId: preset.id,
+          styleMode: preset.styleMode ?? "pbr",
           color: preset.color,
           metalness: preset.metalness,
           roughness: preset.roughness,
@@ -3623,6 +4219,9 @@ export function Viewport3D({
 
   const handleResetTargetMaterial = () => {
     if (materialTargetParts.length === 0) return;
+    const remainingKeys = Object.keys(partMaterialOverrides).filter(
+      (k) => !materialTargetParts.includes(k),
+    );
     setPartMaterialOverrides((prev) => {
       const next = { ...prev };
       for (const name of materialTargetParts) {
@@ -3630,10 +4229,35 @@ export function Viewport3D({
       }
       return next;
     });
+    if (remainingKeys.length === 0) {
+      setDepthSettings(DEFAULT_DEPTH_MAP_SETTINGS);
+    }
   };
 
   const handleResetAllMaterials = () => {
     setPartMaterialOverrides({});
+    setDepthSettings(DEFAULT_DEPTH_MAP_SETTINGS);
+  };
+
+  const handleDepthSettingsChange = (patch: Partial<DepthMapSettings>) => {
+    setDepthSettings((prev) => {
+      const next = { ...prev, ...patch };
+      if (next.nearOffset > next.farOffset - 0.05) {
+        next.nearOffset = Number((next.farOffset - 0.05).toFixed(2));
+      }
+      return next;
+    });
+  };
+
+  const handleAutoFitDepth = () => {
+    setDepthSettings((prev) => ({
+      ...prev,
+      nearOffset: 0,
+      farOffset: 1,
+    }));
+    if (depthAutoRangeRef.current) {
+      setDepthAutoRange({ ...depthAutoRangeRef.current });
+    }
   };
 
   return (
@@ -3714,8 +4338,14 @@ export function Viewport3D({
         </div>
       )}
 
-      {/* Top-left floating viewport mode switcher + part telemetry bar */}
-      <div className="absolute top-4 left-4 z-10 flex items-center gap-2 flex-wrap max-w-[calc(100%-260px)]">
+      {/* Top-left floating viewport mode switcher + camera quick views + fullscreen + part telemetry bar */}
+      <div
+        className={`absolute top-4 left-4 z-10 flex items-center gap-2 flex-wrap ${
+          modelingProgress || loadingModel || isBusy
+            ? "max-w-[calc(100%-260px)]"
+            : "max-w-[calc(100%-32px)]"
+        }`}
+      >
         <div className="flex items-center gap-1 p-1 bg-white/90 backdrop-blur-sm border border-[#DCE0E6] rounded-lg shadow-xs shrink-0">
           {(
             [
@@ -3742,54 +4372,190 @@ export function Viewport3D({
               </button>
             );
           })}
+          {(mode !== "3d" || webglLost) && (
+            <>
+              <span aria-hidden="true" className="mx-0.5 h-4 w-px bg-[#DCE0E6] shrink-0" />
+              <button
+                type="button"
+                onClick={() => setIsFullscreen((v) => !v)}
+                className={`flex items-center gap-1 px-2 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                  isFullscreen
+                    ? "text-[#0F766E] bg-[#F0FDFA] hover:bg-[#CCFBF1]/80"
+                    : "text-[#4B5563] hover:text-[#111827] hover:bg-[#F3F4F6]"
+                }`}
+                title={
+                  isFullscreen
+                    ? t("退出全屏 (Esc)", "Exit fullscreen (Esc)")
+                    : t("全屏展开视口", "Expand viewport fullscreen")
+                }
+                aria-pressed={isFullscreen}
+                aria-label={isFullscreen ? t("退出全屏", "Exit fullscreen") : t("全屏展开", "Fullscreen")}
+              >
+                {isFullscreen ? (
+                  <QiCollapseDiagonal size={14} optical className="shrink-0" />
+                ) : (
+                  <QiExpandDiagonal size={14} optical className="shrink-0" />
+                )}
+                <span className="hidden sm:inline">
+                  {isFullscreen ? t("退出全屏", "Exit") : t("全屏", "Fullscreen")}
+                </span>
+              </button>
+            </>
+          )}
         </div>
 
-        <button
-          type="button"
-          onClick={() => setIsFullscreen((v) => !v)}
-          className={`flex items-center gap-1.5 px-2.5 py-1.5 bg-white/90 backdrop-blur-sm border rounded-lg shadow-xs text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-            isFullscreen
-              ? "border-[#0F766E] text-[#0F766E] bg-[#F0FDFA]/95 hover:bg-[#CCFBF1]/80"
-              : "border-[#DCE0E6] text-[#374151] hover:text-[#111827] hover:bg-white"
-          }`}
-          title={
-            isFullscreen
-              ? t("退出全屏 (Esc)", "Exit fullscreen (Esc)")
-              : t("全屏展开视口", "Expand viewport fullscreen")
-          }
-          aria-pressed={isFullscreen}
-          aria-label={isFullscreen ? t("退出全屏", "Exit fullscreen") : t("全屏展开", "Fullscreen")}
-        >
-          {isFullscreen ? (
-            <QiCollapseDiagonal size={14} optical className="shrink-0" />
-          ) : (
-            <QiExpandDiagonal size={14} optical className="shrink-0" />
-          )}
-          <span className="hidden sm:inline">
-            {isFullscreen ? t("退出全屏", "Exit") : t("全屏", "Fullscreen")}
-          </span>
-        </button>
-
-        {glbAvailable && (
-          <div className="px-3 py-1.5 bg-white/88 backdrop-blur-sm border border-[#DCE0E6] rounded-lg text-xs text-[#4B5563] tabular-nums flex items-center gap-2 whitespace-nowrap shadow-xs shrink-0">
-            <span>{isEn ? `${partNames.length} part${partNames.length === 1 ? "" : "s"}` : `${partNames.length} 零件`}</span>
-            <span aria-hidden="true" className="text-[#CBD2D9]">·</span>
-            <span>{isEn ? `${totalFaces.toLocaleString()} faces` : `${totalFaces.toLocaleString()} 面`}</span>
-            <span aria-hidden="true" className="text-[#CBD2D9]">·</span>
-            <span className={allWatertight ? "text-[#0F766E] font-medium" : "text-[#B45309] font-medium"}>
-              {allWatertight ? t("密封", "Watertight") : t("待检查", "Check")}
-            </span>
-            {combinedSize && (
-              <>
-                <span aria-hidden="true" className="text-[#CBD2D9] hidden 2xl:inline">·</span>
-                <span className="font-mono text-[11px] text-[#374151] hidden 2xl:inline">
-                  {formatNumber(combinedSize[0])}×{formatNumber(combinedSize[1])}×{formatNumber(combinedSize[2])} {unit}
-                </span>
-              </>
-            )}
+        {mode === "3d" && !webglLost && (
+          <div
+            role="toolbar"
+            aria-label={t("快捷视角与全屏", "Quick camera views & fullscreen")}
+            className="flex items-center gap-0.5 p-1 bg-white/90 backdrop-blur-sm border border-[#DCE0E6] rounded-lg shadow-xs shrink-0"
+          >
+            {QUICK_CAMERA_VIEWS.map((view) => {
+              const isFaceView = view.id !== "iso";
+              const isActive = isFaceView
+                ? activeCameraView === view.id
+                : projectionMode === "perspective" &&
+                  (activeCameraView === "iso" || activeCameraView === null);
+              return (
+                <button
+                  key={view.id}
+                  type="button"
+                  onClick={() => {
+                    if (view.id === "iso") {
+                      switchProjectionMode("perspective");
+                    }
+                    animateCameraToView(view.id);
+                  }}
+                  title={isEn ? view.titleEn : view.title}
+                  aria-pressed={isActive}
+                  className={`px-2 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                    isActive
+                      ? "bg-[#0F766E] text-white"
+                      : "text-[#4B5563] hover:text-[#111827] hover:bg-[#F3F4F6]"
+                  }`}
+                >
+                  {isEn ? view.labelEn : view.label}
+                </button>
+              );
+            })}
+            <span aria-hidden="true" className="mx-1 h-4 w-px bg-[#DCE0E6] shrink-0" />
+            <button
+              type="button"
+              onClick={fitCamera}
+              title={t("适应窗口 (F)", "Fit to view (F)")}
+              className="px-2 py-1 text-xs font-medium text-[#4B5563] hover:text-[#111827] hover:bg-[#F3F4F6] rounded-md transition-colors whitespace-nowrap shrink-0"
+            >
+              {t("适应", "Fit")}
+            </button>
+            <span aria-hidden="true" className="mx-1 h-4 w-px bg-[#DCE0E6] shrink-0" />
+            <button
+              type="button"
+              onClick={() => setIsFullscreen((v) => !v)}
+              className={`flex items-center gap-1 px-2 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                isFullscreen
+                  ? "text-[#0F766E] bg-[#F0FDFA] hover:bg-[#CCFBF1]/80"
+                  : "text-[#4B5563] hover:text-[#111827] hover:bg-[#F3F4F6]"
+              }`}
+              title={
+                isFullscreen
+                  ? t("退出全屏 (Esc)", "Exit fullscreen (Esc)")
+                  : t("全屏展开视口", "Expand viewport fullscreen")
+              }
+              aria-pressed={isFullscreen}
+              aria-label={isFullscreen ? t("退出全屏", "Exit fullscreen") : t("全屏展开", "Fullscreen")}
+            >
+              {isFullscreen ? (
+                <QiCollapseDiagonal size={14} optical className="shrink-0" />
+              ) : (
+                <QiExpandDiagonal size={14} optical className="shrink-0" />
+              )}
+              <span className="hidden sm:inline">
+                {isFullscreen ? t("退出全屏", "Exit") : t("全屏", "Fullscreen")}
+              </span>
+            </button>
           </div>
         )}
+
+        {mode === "3d" && !webglLost && (
+          <div
+            role="toolbar"
+            aria-label={t("网格吸附与对齐快捷开关", "Grid snap & alignment quick toggles")}
+            className="flex items-center gap-0.5 p-1 bg-white/90 backdrop-blur-sm border border-[#DCE0E6] rounded-lg shadow-xs shrink-0"
+          >
+            <button
+              type="button"
+              onClick={() => setSnapToGrid((v) => !v)}
+              title={t(
+                `网格吸附（步进 ${formatStepLabel(effectiveGridStep)} ${unit}）`,
+                `Snap to grid (step ${formatStepLabel(effectiveGridStep)} ${unit})`
+              )}
+              aria-pressed={snapToGrid}
+              className={`flex items-center gap-1 px-2 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                snapToGrid
+                  ? "bg-[#0F766E] text-white"
+                  : "text-[#4B5563] hover:text-[#111827] hover:bg-[#F3F4F6]"
+              }`}
+            >
+              <QiMagnet size={14} optical className="shrink-0" />
+              <span className="hidden md:inline">{t("吸附", "Snap")}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setAlignBottom((v) => !v)}
+              title={t("底面贴合网格", "Align bottom to grid")}
+              aria-pressed={alignBottom}
+              className={`flex items-center gap-1 px-2 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                alignBottom
+                  ? "text-[#0F766E] bg-[#0F766E]/10 hover:bg-[#0F766E]/15"
+                  : "text-[#4B5563] hover:text-[#111827] hover:bg-[#F3F4F6]"
+              }`}
+            >
+              <QiAlignBottomSimple size={14} optical className="shrink-0" />
+              <span className="hidden md:inline">{t("贴地", "Ground")}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setCenterOrigin((v) => !v)}
+              title={t("水平居中原点", "Center horizontally on origin")}
+              aria-pressed={centerOrigin}
+              className={`flex items-center gap-1 px-2 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                centerOrigin
+                  ? "text-[#0F766E] bg-[#0F766E]/10 hover:bg-[#0F766E]/15"
+                  : "text-[#4B5563] hover:text-[#111827] hover:bg-[#F3F4F6]"
+              }`}
+            >
+              <QiCrosshair size={14} optical className="shrink-0" />
+              <span className="hidden md:inline">{t("居中", "Center")}</span>
+            </button>
+          </div>
+        )}
+
       </div>
+
+      {/* Bottom-left part telemetry pill */}
+      {glbAvailable && (
+        <div
+          className={`absolute left-4 z-10 px-3 py-1.5 bg-white/88 backdrop-blur-sm border border-[#DCE0E6] rounded-lg text-xs text-[#4B5563] tabular-nums flex items-center gap-2 whitespace-nowrap shadow-xs ${
+            mode === "png" ? "bottom-16" : "bottom-4"
+          }`}
+        >
+          <span>{isEn ? `${partNames.length} part${partNames.length === 1 ? "" : "s"}` : `${partNames.length} 零件`}</span>
+          <span aria-hidden="true" className="text-[#CBD2D9]">·</span>
+          <span>{isEn ? `${totalFaces.toLocaleString()} faces` : `${totalFaces.toLocaleString()} 面`}</span>
+          <span aria-hidden="true" className="text-[#CBD2D9]">·</span>
+          <span className={allWatertight ? "text-[#0F766E] font-medium" : "text-[#B45309] font-medium"}>
+            {allWatertight ? t("密封", "Watertight") : t("待检查", "Check")}
+          </span>
+          {combinedSize && (
+            <>
+              <span aria-hidden="true" className="text-[#CBD2D9] hidden 2xl:inline">·</span>
+              <span className="font-mono text-[11px] text-[#374151] hidden 2xl:inline">
+                {formatNumber(combinedSize[0])}×{formatNumber(combinedSize[1])}×{formatNumber(combinedSize[2])} {unit}
+              </span>
+            </>
+          )}
+        </div>
+      )}
 
       {/* Loading / streaming progress indicator */}
       {(modelingProgress || loadingModel || isBusy) && (
@@ -4393,8 +5159,14 @@ export function Viewport3D({
       {/* Compact sync notice toast */}
       {(viewportNotice || localNotice) && mode === "3d" && (
         <div
-          className={`absolute top-16 z-20 flex flex-col items-start gap-1.5 ${
-            glbAvailable ? (isEn ? "left-32" : "left-28") : "left-4"
+          className={`absolute top-16 z-20 flex flex-col items-start gap-1.5 transition-[left] duration-200 ease-out ${
+            glbAvailable
+              ? leftRailExpanded
+                ? isEn
+                  ? "left-[114px]"
+                  : "left-[98px]"
+                : "left-12"
+              : "left-4"
           }`}
         >
           {viewportNotice && (
@@ -4432,8 +5204,14 @@ export function Viewport3D({
       {/* Error banner */}
       {loadError && mode === "3d" && (
         <div
-          className={`absolute top-16 z-10 flex items-center gap-2 px-3 py-2 bg-white border border-[#FCA5A5] rounded-lg text-xs text-[#991B1B] shadow-xs ${
-            glbAvailable ? (isEn ? "left-32" : "left-28") : "left-4"
+          className={`absolute top-16 z-10 flex items-center gap-2 px-3 py-2 bg-white border border-[#FCA5A5] rounded-lg text-xs text-[#991B1B] shadow-xs transition-[left] duration-200 ease-out ${
+            glbAvailable
+              ? leftRailExpanded
+                ? isEn
+                  ? "left-[114px]"
+                  : "left-[98px]"
+                : "left-12"
+              : "left-4"
           }`}
         >
           <QiCircleWarning size={16} optical className="shrink-0" />
@@ -4441,52 +5219,90 @@ export function Viewport3D({
         </div>
       )}
 
-      {/* Left-side vertical contextual viewport toolbar */}
+      {/* Left-side vertical contextual viewport toolbar (flush & auto-expand on hover) */}
       {mode === "3d" && glbAvailable && (
         <div
-          className={`absolute left-4 top-16 z-20 flex flex-col items-stretch gap-1 p-1.5 ${
-            isEn ? "w-[104px]" : "w-[88px]"
-          } bg-white/92 backdrop-blur-sm border border-[#DCE0E6] rounded-xl shadow-xs`}
+          onMouseEnter={handleLeftRailEnter}
+          onMouseLeave={handleLeftRailLeave}
+          className={`absolute left-0 top-16 z-20 ${leftRailExpanded ? "" : "pr-3"}`}
         >
+          <div
+            className={`flex flex-col items-stretch gap-1 py-1.5 bg-white/92 backdrop-blur-sm border-y border-r border-l-0 border-[#DCE0E6] rounded-l-none rounded-r-xl shadow-xs transition-[width,padding] duration-200 ease-out ${
+              leftRailExpanded
+                ? isEn
+                  ? "w-[104px] px-1.5"
+                  : "w-[88px] px-1.5"
+                : "w-[40px] px-1"
+            }`}
+          >
           <button
             type="button"
             onClick={fitCamera}
-            className="flex items-center justify-center gap-1.5 px-2 py-1.5 text-xs font-medium text-[#374151] hover:text-[#111827] hover:bg-[#F3F4F6] rounded-md transition-colors whitespace-nowrap"
+            className={`flex items-center justify-center py-1.5 text-xs font-medium text-[#374151] hover:text-[#111827] hover:bg-[#F3F4F6] rounded-md transition-colors whitespace-nowrap ${
+              leftRailExpanded ? "px-2" : "px-0"
+            }`}
             title={t("重置视角", "Reset camera")}
+            aria-label={t("重置视角", "Reset camera")}
           >
             <QiRotateCcw size={14} optical className="shrink-0" />
-            <span>{t("重置", "Reset")}</span>
+            <span
+              className={`transition-[max-width,opacity,margin] duration-150 ease-out overflow-hidden ${
+                leftRailExpanded ? "max-w-[68px] opacity-100 ml-1.5" : "max-w-0 opacity-0 ml-0"
+              }`}
+            >
+              {t("重置", "Reset")}
+            </span>
           </button>
           <button
             type="button"
             onClick={() => setWireframe((v) => !v)}
-            className={`flex items-center justify-center gap-1.5 px-2 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+            className={`flex items-center justify-center py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              leftRailExpanded ? "px-2" : "px-0"
+            } ${
               wireframe
                 ? "bg-[#0F766E] text-white"
                 : "text-[#374151] hover:text-[#111827] hover:bg-[#F3F4F6]"
             }`}
             title={t("切换线框显示", "Toggle wireframe")}
+            aria-label={t("切换线框显示", "Toggle wireframe")}
           >
             <Qi3dSphere size={14} optical className="shrink-0" />
-            <span>{t("线框", "Wireframe")}</span>
+            <span
+              className={`transition-[max-width,opacity,margin] duration-150 ease-out overflow-hidden ${
+                leftRailExpanded ? "max-w-[68px] opacity-100 ml-1.5" : "max-w-0 opacity-0 ml-0"
+              }`}
+            >
+              {t("线框", "Wireframe")}
+            </span>
           </button>
           <button
             type="button"
             onClick={() => setShowEdges((v) => !v)}
-            className={`flex items-center justify-center gap-1.5 px-2 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+            className={`flex items-center justify-center py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              leftRailExpanded ? "px-2" : "px-0"
+            } ${
               showEdges
                 ? "text-[#0F766E] bg-[#0F766E]/10"
                 : "text-[#374151] hover:text-[#111827] hover:bg-[#F3F4F6]"
             }`}
             title={t("显示或隐藏零件轮廓棱边", "Show or hide feature edges")}
+            aria-label={t("显示或隐藏零件轮廓棱边", "Show or hide feature edges")}
           >
             <QiBooleanOutline size={14} optical className="shrink-0" />
-            <span>{t("轮廓", "Edges")}</span>
+            <span
+              className={`transition-[max-width,opacity,margin] duration-150 ease-out overflow-hidden ${
+                leftRailExpanded ? "max-w-[68px] opacity-100 ml-1.5" : "max-w-0 opacity-0 ml-0"
+              }`}
+            >
+              {t("轮廓", "Edges")}
+            </span>
           </button>
           <button
             type="button"
             onClick={() => setPartColorMode((v) => !v)}
-            className={`flex items-center justify-center gap-1.5 px-2 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+            className={`flex items-center justify-center py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              leftRailExpanded ? "px-2" : "px-0"
+            } ${
               partColorMode
                 ? "bg-[#0F766E] text-white"
                 : "text-[#374151] hover:text-[#111827] hover:bg-[#F3F4F6]"
@@ -4495,9 +5311,16 @@ export function Viewport3D({
               "将所有零件按工业色板分色显示，便于区分组件",
               "Colorize parts using an industrial palette for clarity"
             )}
+            aria-label={t("按工业色板分色显示", "Colorize parts")}
           >
             <QiPalette size={14} optical className="shrink-0" />
-            <span>{t("分色", "Colorize")}</span>
+            <span
+              className={`transition-[max-width,opacity,margin] duration-150 ease-out overflow-hidden ${
+                leftRailExpanded ? "max-w-[68px] opacity-100 ml-1.5" : "max-w-0 opacity-0 ml-0"
+              }`}
+            >
+              {t("分色", "Colorize")}
+            </span>
           </button>
 
           {/* Shared PBR material & color preset panel */}
@@ -4511,7 +5334,9 @@ export function Viewport3D({
                 setPartsOpen(false);
                 setTransformOpen(false);
               }}
-              className={`w-full flex items-center justify-center gap-1.5 px-2 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              className={`w-full flex items-center justify-center py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                leftRailExpanded ? "px-2" : "px-0"
+              } ${
                 materialOpen || materialOverrideCount > 0
                   ? "text-[#0F766E] bg-[#0F766E]/10"
                   : "text-[#374151] hover:text-[#111827] hover:bg-[#F3F4F6]"
@@ -4520,10 +5345,17 @@ export function Viewport3D({
                 "材质与颜色预设（实时切换选中零件或全部零件外观）",
                 "Material & color presets (live preview on selected or all parts)"
               )}
+              aria-label={t("材质与颜色预设", "Material & color presets")}
               aria-expanded={materialOpen}
             >
               <QiColorSwatch size={14} optical className="shrink-0" />
-              <span>{t("材质", "Material")}</span>
+              <span
+                className={`transition-[max-width,opacity,margin] duration-150 ease-out overflow-hidden ${
+                  leftRailExpanded ? "max-w-[68px] opacity-100 ml-1.5" : "max-w-0 opacity-0 ml-0"
+                }`}
+              >
+                {t("材质", "Material")}
+              </span>
             </button>
 
             {materialOpen && (
@@ -4533,6 +5365,10 @@ export function Viewport3D({
                   current={primaryMaterialOverride}
                   hasTargetOverride={hasTargetMaterialOverride}
                   overrideCount={materialOverrideCount}
+                  depthSettings={depthSettings}
+                  depthAutoRange={depthAutoRange}
+                  onDepthSettingsChange={handleDepthSettingsChange}
+                  onAutoFitDepth={handleAutoFitDepth}
                   onApplyPreset={handleApplyMaterialPreset}
                   onApplyPatch={handleApplyMaterialPatch}
                   onResetTarget={handleResetTargetMaterial}
@@ -4545,25 +5381,37 @@ export function Viewport3D({
           <button
             type="button"
             onClick={() => setShowGrid((v) => !v)}
-            className={`flex items-center justify-center gap-1.5 px-2 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+            className={`flex items-center justify-center py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              leftRailExpanded ? "px-2" : "px-0"
+            } ${
               showGrid
                 ? "text-[#0F766E] bg-[#0F766E]/10"
                 : "text-[#374151] hover:text-[#111827] hover:bg-[#F3F4F6]"
             }`}
             title={t("显示或隐藏测量网格", "Show or hide measurement grid")}
+            aria-label={t("显示或隐藏测量网格", "Toggle measurement grid")}
           >
             <QiGrid size={14} optical className="shrink-0" />
-            <span>{t("网格", "Grid")}</span>
+            <span
+              className={`transition-[max-width,opacity,margin] duration-150 ease-out overflow-hidden ${
+                leftRailExpanded ? "max-w-[68px] opacity-100 ml-1.5" : "max-w-0 opacity-0 ml-0"
+              }`}
+            >
+              {t("网格", "Grid")}
+            </span>
           </button>
           <button
             type="button"
             onClick={() => setShowAxes((v) => !v)}
-            className={`flex items-center justify-center gap-1.5 px-2 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+            className={`flex items-center justify-center py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              leftRailExpanded ? "px-2" : "px-0"
+            } ${
               showAxes
                 ? "text-[#0F766E] bg-[#0F766E]/10"
                 : "text-[#374151] hover:text-[#111827] hover:bg-[#F3F4F6]"
             }`}
             title={t("显示或隐藏原点坐标轴", "Show or hide origin axes")}
+            aria-label={t("显示或隐藏原点坐标轴", "Toggle origin axes")}
             aria-pressed={showAxes}
           >
             <svg
@@ -4582,7 +5430,13 @@ export function Viewport3D({
               <path d="M5 19l4.2-4.2" />
               <path d="M12.2 11.8l2.2-2.2" />
             </svg>
-            <span>{t("坐标轴", "Axes")}</span>
+            <span
+              className={`transition-[max-width,opacity,margin] duration-150 ease-out overflow-hidden ${
+                leftRailExpanded ? "max-w-[68px] opacity-100 ml-1.5" : "max-w-0 opacity-0 ml-0"
+              }`}
+            >
+              {t("坐标轴", "Axes")}
+            </span>
           </button>
 
           <span aria-hidden="true" className="h-px w-full bg-[#E5E7EB] my-0.5 shrink-0" />
@@ -4590,12 +5444,15 @@ export function Viewport3D({
           <button
             type="button"
             onClick={() => switchProjectionMode("perspective")}
-            className={`flex items-center justify-center gap-1.5 px-2 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+            className={`flex items-center justify-center py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              leftRailExpanded ? "px-2" : "px-0"
+            } ${
               projectionMode === "perspective"
                 ? "text-[#0F766E] bg-[#0F766E]/10"
                 : "text-[#374151] hover:text-[#111827] hover:bg-[#F3F4F6]"
             }`}
             title={t("透视投影视角（近大远小）", "Perspective projection")}
+            aria-label={t("透视投影视角", "Perspective projection")}
             aria-pressed={projectionMode === "perspective"}
           >
             <svg
@@ -4613,21 +5470,36 @@ export function Viewport3D({
               <path d="M4.5 10.5L7.5 6h9l3 4.5" />
               <rect x="4.5" y="10.5" width="15" height="8" rx="1.6" />
             </svg>
-            <span>{t("透视", "Persp")}</span>
+            <span
+              className={`transition-[max-width,opacity,margin] duration-150 ease-out overflow-hidden ${
+                leftRailExpanded ? "max-w-[68px] opacity-100 ml-1.5" : "max-w-0 opacity-0 ml-0"
+              }`}
+            >
+              {t("透视", "Persp")}
+            </span>
           </button>
           <button
             type="button"
             onClick={() => switchProjectionMode("orthographic")}
-            className={`flex items-center justify-center gap-1.5 px-2 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+            className={`flex items-center justify-center py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              leftRailExpanded ? "px-2" : "px-0"
+            } ${
               projectionMode === "orthographic"
                 ? "text-[#0F766E] bg-[#0F766E]/10"
                 : "text-[#374151] hover:text-[#111827] hover:bg-[#F3F4F6]"
             }`}
             title={t("正交投影视角（平行投影，无透视畸变）", "Orthographic projection (no foreshortening)")}
+            aria-label={t("正交投影视角", "Orthographic projection")}
             aria-pressed={projectionMode === "orthographic"}
           >
             <QiHexagonCube size={14} optical className="shrink-0" />
-            <span>{t("正交", "Ortho")}</span>
+            <span
+              className={`transition-[max-width,opacity,margin] duration-150 ease-out overflow-hidden ${
+                leftRailExpanded ? "max-w-[68px] opacity-100 ml-1.5" : "max-w-0 opacity-0 ml-0"
+              }`}
+            >
+              {t("正交", "Ortho")}
+            </span>
           </button>
 
           <span aria-hidden="true" className="h-px w-full bg-[#E5E7EB] my-0.5 shrink-0" />
@@ -4636,7 +5508,9 @@ export function Viewport3D({
             type="button"
             onClick={handleOpenAnimation}
             disabled={!hasAnimation}
-            className={`relative flex items-center justify-center gap-1.5 px-2 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+            className={`relative flex items-center justify-center py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              leftRailExpanded ? "px-2" : "px-0"
+            } ${
               !hasAnimation
                 ? "text-[#9CA3AF] opacity-55 cursor-not-allowed"
                 : animOpen
@@ -4646,22 +5520,31 @@ export function Viewport3D({
             title={
               !hasAnimation
                 ? t(
-                    "当前模型暂无动画。可在 AI 建模对话中要求添加动画效果（如旋转、开合、拆解或装配）。",
-                    "No animation in this model. Ask the AI modeling agent to add animation (e.g., spin, open/close, explode, or assemble)."
+                    "当前模型暂无动画。可在文本建模对话中要求添加动画效果（如旋转、开合、拆解或装配）。",
+                    "No animation in this model. Ask the modeling agent to add animation (e.g., spin, open/close, explode, or assemble)."
                   )
                 : animOpen
                   ? t("收起动画时间轴", "Close animation timeline")
                   : t("打开动画时间轴预览", "Open animation timeline preview")
             }
+            aria-label={t("动画时间轴", "Animation timeline")}
             aria-pressed={hasAnimation ? animOpen : undefined}
             aria-disabled={!hasAnimation}
           >
             <QiMotion size={14} optical className="shrink-0" />
-            <span>{t("动画", "Animate")}</span>
+            <span
+              className={`transition-[max-width,opacity,margin] duration-150 ease-out overflow-hidden ${
+                leftRailExpanded ? "max-w-[68px] opacity-100 ml-1.5" : "max-w-0 opacity-0 ml-0"
+              }`}
+            >
+              {t("动画", "Animate")}
+            </span>
             {hasAnimation && !animOpen && (
               <span
                 aria-hidden="true"
-                className="w-1.5 h-1.5 rounded-full bg-[#0F766E] shrink-0"
+                className={`w-1.5 h-1.5 rounded-full bg-[#0F766E] shrink-0 ${
+                  leftRailExpanded ? "ml-1" : "absolute top-1 right-1"
+                }`}
               />
             )}
           </button>
@@ -4678,7 +5561,9 @@ export function Viewport3D({
                 setPartsOpen(false);
                 setMaterialOpen(false);
               }}
-              className={`w-full flex items-center justify-between gap-1 px-2 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap tabular-nums ${
+              className={`w-full flex items-center justify-center py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap tabular-nums ${
+                leftRailExpanded ? "px-2" : "px-0"
+              } ${
                 stepOpen || gridStepOverride !== null
                   ? "text-[#0F766E] bg-[#0F766E]/10"
                   : "text-[#374151] hover:text-[#111827] hover:bg-[#F3F4F6]"
@@ -4687,10 +5572,20 @@ export function Viewport3D({
                 `调整网格步进尺寸（当前 ${formatStepLabel(effectiveGridStep)} ${unit}）`,
                 `Adjust grid step size (current ${formatStepLabel(effectiveGridStep)} ${unit})`
               )}
+              aria-label={t("调整网格步进尺寸", "Adjust grid step size")}
               aria-expanded={stepOpen}
             >
-              <span>{t("步进", "Step")}</span>
-              <QiChevronDown size={12} optical className="shrink-0 opacity-75 -rotate-90" />
+              <QiRuler size={14} optical className="shrink-0" />
+              <span
+                className={`transition-[max-width,opacity,margin] duration-150 ease-out overflow-hidden ${
+                  leftRailExpanded ? "max-w-[52px] opacity-100 ml-1.5" : "max-w-0 opacity-0 ml-0"
+                }`}
+              >
+                {t("步进", "Step")}
+              </span>
+              {leftRailExpanded && (
+                <QiChevronDown size={12} optical className="shrink-0 ml-auto opacity-75 -rotate-90" />
+              )}
             </button>
 
             {stepOpen && (
@@ -4776,16 +5671,25 @@ export function Viewport3D({
                 setPartsOpen(false);
                 setMaterialOpen(false);
               }}
-              className={`w-full flex items-center justify-center gap-1.5 px-2 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              className={`w-full flex items-center justify-center py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                leftRailExpanded ? "px-2" : "px-0"
+              } ${
                 alignOpen || snapToGrid || showAxes
                   ? "text-[#0F766E] bg-[#0F766E]/10"
                   : "text-[#374151] hover:text-[#111827] hover:bg-[#F3F4F6]"
               }`}
               title={t("网格对齐与坐标轴设置", "Grid alignment and axes settings")}
+              aria-label={t("网格对齐与坐标轴设置", "Grid alignment and axes settings")}
               aria-expanded={alignOpen}
             >
               <QiAlignBottomSimple size={14} optical className="shrink-0" />
-              <span>{t("对齐", "Align")}</span>
+              <span
+                className={`transition-[max-width,opacity,margin] duration-150 ease-out overflow-hidden ${
+                  leftRailExpanded ? "max-w-[68px] opacity-100 ml-1.5" : "max-w-0 opacity-0 ml-0"
+                }`}
+              >
+                {t("对齐", "Align")}
+              </span>
             </button>
 
             {alignOpen && (
@@ -4859,19 +5763,28 @@ export function Viewport3D({
                 setMaterialOpen(false);
                 setTransformOpen(false);
               }}
-              className={`w-full flex items-center justify-center gap-1 px-2 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap tabular-nums ${
+              className={`w-full flex items-center justify-center py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap tabular-nums ${
+                leftRailExpanded ? "px-2" : "px-0"
+              } ${
                 partsOpen || hiddenParts.size > 0 || selectedList.length > 0
                   ? "text-[#0F766E] bg-[#0F766E]/10"
                   : "text-[#374151] hover:text-[#111827] hover:bg-[#F3F4F6]"
               }`}
               title={t(
-                "场景零件列表（选中、多选、隐藏、聚焦、删除）",
-                "Scene parts (select, multi-select, hide, focus, delete)"
+                `场景零件列表（共 ${partNames.length} 个 · 选中、多选、隐藏、聚焦、删除）`,
+                `Scene parts (${partNames.length} · select, multi-select, hide, focus, delete)`
               )}
+              aria-label={t(`场景零件列表 (${partNames.length})`, `Scene parts (${partNames.length})`)}
               aria-expanded={partsOpen}
             >
               <QiLayer size={14} optical className="shrink-0" />
-              <span>{t(`零件 ${partNames.length}`, `Parts ${partNames.length}`)}</span>
+              <span
+                className={`transition-[max-width,opacity,margin] duration-150 ease-out overflow-hidden ${
+                  leftRailExpanded ? "max-w-[68px] opacity-100 ml-1" : "max-w-0 opacity-0 ml-0"
+                }`}
+              >
+                {t(`零件 ${partNames.length}`, `Parts ${partNames.length}`)}
+              </span>
             </button>
 
             {partsOpen && (
@@ -5009,13 +5922,26 @@ export function Viewport3D({
                   )
                 );
               }}
-              className="w-full flex items-center justify-center gap-1 px-2 py-1.5 text-xs font-medium rounded-md text-[#B45309] bg-[#FEF3C7] hover:bg-[#FDE68A] transition-colors whitespace-nowrap tabular-nums"
-              title={t("显示所有临时隐藏的零件 (Shift+H)", "Show all hidden parts (Shift+H)")}
+              className={`w-full flex items-center justify-center py-1.5 text-xs font-medium rounded-md text-[#B45309] bg-[#FEF3C7] hover:bg-[#FDE68A] transition-colors whitespace-nowrap tabular-nums ${
+                leftRailExpanded ? "px-2" : "px-0"
+              }`}
+              title={t(
+                `显示所有临时隐藏的零件 (${hiddenParts.size} · Shift+H)`,
+                `Show all hidden parts (${hiddenParts.size} · Shift+H)`
+              )}
+              aria-label={t(`显示所有隐藏零件 (${hiddenParts.size})`, `Show all hidden parts (${hiddenParts.size})`)}
             >
               <QiEye size={13} optical className="shrink-0" />
-              <span>{t(`显全 ${hiddenParts.size}`, `Show ${hiddenParts.size}`)}</span>
+              <span
+                className={`transition-[max-width,opacity,margin] duration-150 ease-out overflow-hidden ${
+                  leftRailExpanded ? "max-w-[68px] opacity-100 ml-1" : "max-w-0 opacity-0 ml-0"
+                }`}
+              >
+                {t(`显全 ${hiddenParts.size}`, `Show ${hiddenParts.size}`)}
+              </span>
             </button>
           )}
+          </div>
         </div>
       )}
 
@@ -5065,6 +5991,7 @@ export function Viewport3D({
             controlsRef={controlsRef}
             hasModel={glbAvailable}
             onSelectView={animateCameraToView}
+            onActiveViewChange={setActiveCameraView}
           />
         </div>
       )}

@@ -2,10 +2,36 @@ import { useEffect, useRef, useState } from "react";
 import { QiCircleCheck, QiDeleteClose, QiLoader, QiRotateCw, QiTriangleWarning } from "qingicon-react";
 import {
   checkScultaUpdate,
+  compareSemver,
+  ensureScultaUpdate,
+  fetchHealth,
   runScultaUpdate,
   type ScultaUpdateResult,
 } from "../lib/api";
 import { useI18n } from "../lib/i18n";
+
+const SCULTA_TARGET_VERSION_KEY = "sculta_studio_sculta_target_version";
+
+function readSavedScultaTarget(): string {
+  try {
+    return window.localStorage.getItem(SCULTA_TARGET_VERSION_KEY)?.trim() || "";
+  } catch {
+    return "";
+  }
+}
+
+function saveScultaTarget(version: string) {
+  const clean = version.trim().replace(/^v/i, "");
+  if (!clean) return;
+  try {
+    const prev = readSavedScultaTarget();
+    if (!prev || compareSemver(clean, prev) > 0) {
+      window.localStorage.setItem(SCULTA_TARGET_VERSION_KEY, clean);
+    }
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 interface ScultaUpdateButtonProps {
   currentVersion: string;
@@ -33,6 +59,7 @@ export function ScultaUpdateButton({
   const [updating, setUpdating] = useState(false);
   const [feedback, setFeedback] = useState<FeedbackState | null>(null);
   const dismissTimerRef = useRef<number | null>(null);
+  const autoRestoreAttemptedRef = useRef(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -81,9 +108,72 @@ export function ScultaUpdateButton({
     };
   }, [feedback]);
 
-  // Silently check npm registry on mount to show current version & available update badge
+  // Silently check npm registry on mount and auto-restore if sandbox rolled back a previously updated version
   useEffect(() => {
     let mounted = true;
+
+    const maybeAutoRestore = (observedVersion: string) => {
+      const savedTarget = readSavedScultaTarget();
+      if (
+        !autoRestoreAttemptedRef.current &&
+        savedTarget &&
+        (!observedVersion || compareSemver(savedTarget, observedVersion) > 0)
+      ) {
+        autoRestoreAttemptedRef.current = true;
+        setUpdating(true);
+        showFeedback(
+          {
+            kind: "info",
+            text: t(
+              `检测到重启后 Sculta 版本回退（当前 v${observedVersion || "--"}），正在自动恢复至 v${savedTarget}...`,
+              `Sculta rolled back after restart (v${observedVersion || "--"}). Restoring to v${savedTarget}...`
+            ),
+          },
+          0
+        );
+        void ensureScultaUpdate(savedTarget)
+          .then((result) => {
+            if (!mounted) return;
+            saveScultaTarget(result.currentVersion);
+            setDisplayVersion(result.currentVersion);
+            setLatestVersion(result.latestVersion);
+            setUpdateAvailable(
+              Boolean(result.latestVersion && compareSemver(result.latestVersion, result.currentVersion) > 0)
+            );
+            onVersionChange?.(result.currentVersion);
+            onUpdated?.(result);
+            showFeedback(
+              {
+                kind: "success",
+                text: t(
+                  `已自动恢复 Sculta 至 v${result.currentVersion}`,
+                  `Automatically restored Sculta to v${result.currentVersion}`
+                ),
+              },
+              5500
+            );
+          })
+          .catch((err) => {
+            if (!mounted) return;
+            showFeedback(
+              {
+                kind: "error",
+                text:
+                  err instanceof Error
+                    ? err.message
+                    : t("自动恢复 Sculta 版本失败，请手动点击更新。", "Failed to auto-restore Sculta version."),
+              },
+              6500
+            );
+          })
+          .finally(() => {
+            if (mounted) setUpdating(false);
+          });
+      } else if (observedVersion) {
+        saveScultaTarget(observedVersion);
+      }
+    };
+
     checkScultaUpdate(false)
       .then((info) => {
         if (!mounted) return;
@@ -93,9 +183,23 @@ export function ScultaUpdateButton({
         }
         setLatestVersion(info.latestVersion);
         setUpdateAvailable(Boolean(info.updateAvailable));
+        maybeAutoRestore(info.currentVersion || "");
       })
       .catch(() => {
-        // Silent failure on background boot check
+        // Fallback to local health endpoint so auto-restore works even if registry check fails
+        void fetchHealth()
+          .then((health) => {
+            if (!mounted) return;
+            const localVer = health.scultaVersion || "";
+            if (localVer) {
+              setDisplayVersion(localVer);
+              onVersionChange?.(localVer);
+            }
+            maybeAutoRestore(localVer);
+          })
+          .catch(() => {
+            // Silent failure on background boot check
+          });
       });
     return () => {
       mounted = false;
@@ -140,6 +244,7 @@ export function ScultaUpdateButton({
       );
 
       const result = await runScultaUpdate();
+      saveScultaTarget(result.currentVersion);
       setDisplayVersion(result.currentVersion);
       setLatestVersion(result.latestVersion);
       setUpdateAvailable(false);
