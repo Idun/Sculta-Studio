@@ -53,6 +53,7 @@ export function fetchBobSkill(): Promise<BobSkillInfo> {
 export function evalBobScript(params: {
   code: string;
   strict?: boolean;
+  params?: Record<string, string | number | boolean>;
 }): Promise<BobSnapshot> {
   return bobFetch<BobSnapshot>("/api/bob/eval", {
     method: "POST",
@@ -97,6 +98,36 @@ export function importBobFile(params: {
   snapshot: BobSnapshot;
 }> {
   return bobFetch("/api/bob/import", {
+    method: "POST",
+    body: JSON.stringify(params),
+  });
+}
+
+export function inspectBobAsset(filename: string): Promise<{
+  ok: boolean;
+  filename: string;
+  diagnostics: Record<string, unknown>;
+}> {
+  return bobFetch("/api/bob/inspect-asset", {
+    method: "POST",
+    body: JSON.stringify({ filename }),
+  });
+}
+
+export function convertBobAsset(params: {
+  filename: string;
+  contentBase64: string;
+  outputFormat: string;
+  fromUnit?: string;
+  toUnit?: string;
+}): Promise<{
+  ok: boolean;
+  filename: string;
+  mimeType: string;
+  bytes: number;
+  dataBase64: string;
+}> {
+  return bobFetch("/api/bob/convert", {
     method: "POST",
     body: JSON.stringify(params),
   });
@@ -181,6 +212,7 @@ export function buildBobExportUrl(
     size?: number;
     frames?: number;
     fps?: number;
+    params?: Record<string, string | number | boolean>;
     download?: boolean;
   } = {}
 ): string {
@@ -192,6 +224,11 @@ export function buildBobExportUrl(
   if (options.size) params.set("size", String(options.size));
   if (options.frames) params.set("frames", String(options.frames));
   if (options.fps) params.set("fps", String(options.fps));
+  if (options.params) {
+    for (const [k, v] of Object.entries(options.params)) {
+      params.append("set", `${k}=${String(v)}`);
+    }
+  }
   if (options.download) params.set("download", "1");
   return `/api/bob/export/${encodeURIComponent(format)}?${params.toString()}`;
 }

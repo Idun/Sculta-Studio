@@ -20,7 +20,7 @@ interface BobCodePanelProps {
   running: boolean;
   rendering: boolean;
   onCodeChange: (code: string) => void;
-  onRun: () => void;
+  onRun: (params?: Record<string, string>) => void;
   onRender: (quality: "preview" | "high") => void;
   onClear: () => void;
   onImportClick: () => void;
@@ -39,9 +39,25 @@ export function BobCodePanel({
 }: BobCodePanelProps) {
   const { t } = useI18n();
   const [exportedNotice, setExportedNotice] = useState(false);
+  const [showParams, setShowParams] = useState(false);
+  const [paramsText, setParamsText] = useState("");
   const exportTimerRef = useRef<number | null>(null);
   const obs = snapshot?.observation;
   const parts = obs?.parts ? Object.entries(obs.parts) : [];
+
+  const parseOverrideParams = (): Record<string, string> | undefined => {
+    const out: Record<string, string> = {};
+    for (const seg of paramsText.split(/[;,\n]+/)) {
+      const idx = seg.indexOf("=");
+      if (idx <= 0) continue;
+      const k = seg.slice(0, idx).trim();
+      const v = seg.slice(idx + 1).trim();
+      if (/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(k) && v) {
+        out[k] = v;
+      }
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+  };
 
   useEffect(() => {
     return () => {
@@ -92,6 +108,19 @@ export function BobCodePanel({
         <div className="flex items-center gap-1.5">
           <button
             type="button"
+            onClick={() => setShowParams((v) => !v)}
+            title={t("注入 --set 参数覆盖脚本变量", "Inject --set parameter overrides")}
+            className={`h-7 px-2 text-[11.5px] font-medium border rounded-md transition-colors ${
+              showParams || paramsText.trim()
+                ? "text-[#0F766E] bg-[#F0FDFA] border-[#0F766E]/40"
+                : "text-[#374151] bg-white hover:bg-[#F3F4F6] border-[#DCE0E6]"
+            }`}
+          >
+            {t("参数", "Params")}
+          </button>
+
+          <button
+            type="button"
             onClick={onImportClick}
             title={t("导入 .pipe / .obj / .stl 文件", "Import .pipe / .obj / .stl")}
             className="h-7 px-2 text-[11.5px] font-medium text-[#374151] bg-white hover:bg-[#F3F4F6] border border-[#DCE0E6] rounded-md flex items-center gap-1 transition-colors"
@@ -127,6 +156,19 @@ export function BobCodePanel({
         </div>
       </div>
 
+      {showParams && (
+        <div className="px-4 py-2 border-b border-[#EEF0F3] bg-[#F8F9FB] flex items-center gap-2">
+          <span className="text-[11px] font-mono text-[#6B7280] shrink-0">--set</span>
+          <input
+            type="text"
+            value={paramsText}
+            onChange={(e) => setParamsText(e.target.value)}
+            placeholder={t("示例：w=0.3; h=0.5", "e.g. w=0.3; h=0.5")}
+            className="flex-1 min-w-0 h-7 px-2 text-[11.5px] font-mono text-[#111827] bg-white border border-[#DCE0E6] rounded-md outline-none focus:border-[#0F766E]"
+          />
+        </div>
+      )}
+
       <div className="flex-1 min-h-0 flex flex-col">
         <textarea
           value={code}
@@ -134,7 +176,7 @@ export function BobCodePanel({
           onKeyDown={(e) => {
             if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
               e.preventDefault();
-              onRun();
+              onRun(parseOverrideParams());
             }
           }}
           spellCheck={false}
@@ -213,7 +255,7 @@ export function BobCodePanel({
         <button
           type="button"
           disabled={running || !code.trim()}
-          onClick={onRun}
+          onClick={() => onRun(parseOverrideParams())}
           className="h-8 px-3.5 text-xs font-medium text-white bg-[#0F766E] hover:bg-[#0D655E] rounded-lg flex items-center gap-1.5 disabled:opacity-45 transition-colors"
         >
           {running ? (

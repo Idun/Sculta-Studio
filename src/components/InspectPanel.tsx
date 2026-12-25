@@ -1,8 +1,16 @@
+import { useEffect, useState } from "react";
 import { QiCircleCheck, QiTriangleWarning, QiRefresh } from "qingicon-react";
 import { AssemblyTreeView } from "./AssemblyTreeView";
+import { runScultaLint } from "../lib/api";
 import type { AssemblyParentMap } from "../lib/assemblyHierarchy";
 import { useI18n } from "../lib/i18n";
-import type { StudioSnapshot } from "../types";
+import type { ScultaLintProfile, ScultaLintReport, StudioSnapshot } from "../types";
+
+const LINT_PROFILES: Array<{ id: ScultaLintProfile; label: string; labelEn: string }> = [
+  { id: "general", label: "通用", labelEn: "General" },
+  { id: "mechanical", label: "机械", labelEn: "Mech" },
+  { id: "print", label: "打印", labelEn: "Print" },
+];
 
 interface InspectPanelProps {
   snapshot: StudioSnapshot | null;
@@ -44,10 +52,38 @@ export function InspectPanel({
   onFlattenAssembly,
 }: InspectPanelProps) {
   const { isEn, t } = useI18n();
+  const [lintProfile, setLintProfile] = useState<ScultaLintProfile>("general");
+  const [profileLint, setProfileLint] = useState<ScultaLintReport | null>(null);
+  const [profileHelpers, setProfileHelpers] = useState<string[] | null>(null);
+  const [lintBusy, setLintBusy] = useState(false);
+
   const parts = snapshot?.observation?.parts || {};
   const partNames = Object.keys(parts);
-  const lint = snapshot?.lint;
+  const lint = lintProfile === "general" ? snapshot?.lint : (profileLint ?? snapshot?.lint);
+  const consumedHelpers = profileHelpers ?? snapshot?.consumedHelpers ?? [];
+  const booleanApproximate = Boolean(snapshot?.observation?.boolean_approximate);
   const unit = snapshot?.unit || "m";
+
+  useEffect(() => {
+    setProfileLint(null);
+    setProfileHelpers(null);
+    if (lintProfile === "general" || partNames.length === 0) return;
+    let active = true;
+    setLintBusy(true);
+    void runScultaLint(lintProfile)
+      .then((res) => {
+        if (!active) return;
+        setProfileLint(res.lint);
+        setProfileHelpers(res.consumedHelpers);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (active) setLintBusy(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [lintProfile, snapshot?.revision, partNames.length]);
 
   const orderedPartNames = selectedPart && parts[selectedPart]
     ? [selectedPart, ...partNames.filter((n) => n !== selectedPart)]
@@ -115,25 +151,70 @@ export function InspectPanel({
 
             {/* Lint summary */}
             <section>
-              <div className="flex items-center justify-between mb-2">
+              <div className="flex items-center justify-between gap-2 mb-2 flex-wrap">
                 <h3 className="text-xs font-semibold text-[#111827]">
                   {t("整体工艺状态", "Overall DFM Status")}
                 </h3>
-                {lint?.clean ? (
-                  <span className="flex items-center gap-1 text-xs font-medium text-[#0F766E]">
-                    <QiCircleCheck size={14} optical className="shrink-0" />
-                    {t("检查通过", "Passed")}
-                  </span>
-                ) : (
-                  <span className="flex items-center gap-1 text-xs font-medium text-[#B45309]">
-                    <QiTriangleWarning size={14} optical className="shrink-0" />
+                <div className="flex items-center gap-2">
+                  <div className="inline-flex rounded-md border border-[#E5E7EB] bg-[#F8F9FB] p-0.5">
+                    {LINT_PROFILES.map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        disabled={lintBusy}
+                        onClick={() => setLintProfile(p.id)}
+                        className={`px-2 py-0.5 rounded text-[10.5px] font-medium transition-colors ${
+                          lintProfile === p.id
+                            ? "bg-white text-[#0F766E] shadow-[0_1px_1px_rgba(0,0,0,0.06)]"
+                            : "text-[#6B7280] hover:text-[#111827]"
+                        }`}
+                      >
+                        {isEn ? p.labelEn : p.label}
+                      </button>
+                    ))}
+                  </div>
+                  {lint?.clean ? (
+                    <span className="flex items-center gap-1 text-xs font-medium text-[#0F766E]">
+                      <QiCircleCheck size={14} optical className="shrink-0" />
+                      {t("检查通过", "Passed")}
+                    </span>
+                  ) : (
+                    <span className="flex items-center gap-1 text-xs font-medium text-[#B45309]">
+                      <QiTriangleWarning size={14} optical className="shrink-0" />
+                      {t(
+                        `${lint?.findings.length || 0} 条提示`,
+                        `${lint?.findings.length || 0} finding${(lint?.findings.length || 0) === 1 ? "" : "s"}`,
+                      )}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {booleanApproximate && (
+                <div className="mb-2 px-3 py-2 rounded-lg border border-[#FDE68A] bg-[#FFFBEB] flex items-start gap-2 text-[11.5px] text-[#92400E]">
+                  <QiTriangleWarning size={13} optical className="shrink-0 mt-0.5" />
+                  <span>
                     {t(
-                      `${lint?.findings.length || 0} 条提示`,
-                      `${lint?.findings.length || 0} finding${(lint?.findings.length || 0) === 1 ? "" : "s"}`,
+                      "当前历史包含近似布尔偏移，建议检查相交缝隙或在需要严格公差时回退调整。",
+                      "An approximate shifted Boolean is present in scene history; inspect mating edges."
                     )}
                   </span>
-                )}
-              </div>
+                </div>
+              )}
+
+              {consumedHelpers.length > 0 && (
+                <div className="mb-2 flex items-center gap-1.5 flex-wrap text-[11px] text-[#6B7280]">
+                  <span>{t("已合并辅助件：", "Consumed helpers:")}</span>
+                  {consumedHelpers.map((h) => (
+                    <span
+                      key={h}
+                      className="px-1.5 py-0.5 rounded bg-[#F3F4F6] font-mono text-[10.5px] text-[#374151]"
+                    >
+                      {h}
+                    </span>
+                  ))}
+                </div>
+              )}
 
               {lint && lint.findings.length > 0 ? (
                 <ul className="divide-y divide-[#EEF0F3] border-t border-b border-[#E5E7EB]">

@@ -1,4 +1,6 @@
 export type ScultaUnit = "m" | "cm" | "mm" | "um" | "in" | "ft";
+export type ScultaLintProfile = "general" | "mechanical" | "print";
+export type ScultaRenderMode = "shaded" | "section" | "wire" | "scale";
 
 export interface ScultaInvariants {
   verts: number;
@@ -133,6 +135,8 @@ export interface StudioSnapshot {
   revision: number;
   observation: ScultaObservation;
   lint: ScultaLintReport | null;
+  lintProfile?: ScultaLintProfile;
+  consumedHelpers?: string[];
   featuresByPart: Record<string, ScultaFeaturesResult>;
   glbAvailable: boolean;
   assets?: string[];

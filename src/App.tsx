@@ -16,6 +16,7 @@ import {
   computeModelingProgressPercent,
   normalizeProgressStage,
 } from "./components/ModelingProgressBar";
+import { ProjectTabsBar } from "./components/ProjectTabsBar";
 import { ScultaUpdateButton } from "./components/ScultaUpdateButton";
 import { SettingsMenu, type SettingsOpenSignal } from "./components/SettingsMenu";
 import { ShortcutsButton } from "./components/ShortcutsModal";
@@ -25,17 +26,29 @@ import {
   type PartTransformPayload,
   type ViewportActions,
 } from "./components/Viewport3D";
+import { WorkspaceHubOverlay, WorkspaceToolBar } from "./components/WorkspaceSidebar";
 import {
   evalScript,
   fetchModelQuota,
   fetchSkill,
   fetchState,
+  getSessionId,
   importAssetFile,
   rollbackAgentCheckpoint,
   runTx,
+  setActiveSessionId,
   streamAgentMessage,
   setUnit as updateSessionUnit,
 } from "./lib/api";
+import {
+  createProjectTab,
+  createProjectThreadId,
+  loadActiveProjectTabId,
+  loadStoredProjectTabs,
+  saveActiveProjectTabId,
+  saveStoredProjectTabs,
+  type ProjectTabRecord,
+} from "./lib/projectTabs";
 import {
   buildTransformScriptSync,
   invertAffineTransform,
@@ -312,16 +325,76 @@ interface BobHistoryEntry {
   op?: SceneAffineOp;
 }
 
-const NAV_TABS: Array<{ id: ActiveTab; label: string; labelEn: string }> = [
-  { id: "image", label: "图片建模", labelEn: "Image Modeling" },
-  { id: "chat", label: "文本建模", labelEn: "Text Modeling" },
-  { id: "code", label: "代码编辑", labelEn: "Code" },
-  { id: "inspect", label: "几何检查", labelEn: "Inspect" },
-  { id: "skill", label: "Skill 文档", labelEn: "Skill Docs" },
-];
+interface ProjectRuntimeCache {
+  snapshot: StudioSnapshot | null;
+  codeDraft: string;
+  bobSnapshot: BobSnapshot | null;
+  bobCodeDraft: string;
+  sceneHistory: SceneHistoryEntry[];
+  sceneRedoHistory: SceneHistoryEntry[];
+  bobHistory: BobHistoryEntry[];
+  bobRedoHistory: BobHistoryEntry[];
+  messages: ChatMessage[];
+  chatInput: string;
+  chatAttachments: ChatImage[];
+  assemblyParentsByEngine: {
+    sculta: AssemblyParentMap;
+    bob: AssemblyParentMap;
+  };
+  viewportMode: ViewportMode;
+  renderView: RenderView;
+  bobPngSource: "views" | "raytrace";
+  selectedPart: string | null;
+  strictMode: boolean;
+  codeError: string | null;
+  importNotice: string | null;
+  lastElapsedMs: number | null;
+  activeLibraryProjectId: string | null;
+  activeThreadId: string;
+  activeTab: ActiveTab;
+}
 
 export default function App() {
-  const { isEn, t } = useI18n();
+  const { t } = useI18n();
+  const initialThreadsRef = useRef<ChatThread[] | null>(null);
+  if (initialThreadsRef.current === null) {
+    initialThreadsRef.current = loadStoredThreads();
+  }
+  const initialBootRef = useRef<{
+    tabs: ProjectTabRecord[];
+    activeId: string;
+    activeTabRecord: ProjectTabRecord;
+  } | null>(null);
+  if (initialBootRef.current === null) {
+    const legacyEngine: ModelingEngine = (() => {
+      try {
+        return window.localStorage.getItem(ACTIVE_ENGINE_STORAGE_KEY) === "bob" ? "bob" : "sculta";
+      } catch {
+        return "sculta";
+      }
+    })();
+    const loadedTabs = loadStoredProjectTabs({
+      sessionId: getSessionId(),
+      engine: legacyEngine,
+      libraryProjectId: loadActiveLibraryProjectId(),
+      threadIds: initialThreadsRef.current.map((th) => th.id),
+    });
+    const activeId = loadActiveProjectTabId(loadedTabs);
+    const activeTabRecord = loadedTabs.find((tab) => tab.id === activeId) || loadedTabs[0];
+    setActiveSessionId(activeTabRecord.sessionId);
+    initialBootRef.current = {
+      tabs: loadedTabs,
+      activeId: activeTabRecord.id,
+      activeTabRecord,
+    };
+  }
+
+  const [projectTabs, setProjectTabs] = useState<ProjectTabRecord[]>(initialBootRef.current.tabs);
+  const [activeProjectId, setActiveProjectId] = useState<string>(initialBootRef.current.activeId);
+  const projectTabsRef = useRef<ProjectTabRecord[]>(projectTabs);
+  const activeProjectIdRef = useRef<string>(activeProjectId);
+  const projectCachesRef = useRef<Map<string, ProjectRuntimeCache>>(new Map());
+  const [workspaceMenuOpen, setWorkspaceMenuOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<ActiveTab>("chat");
   const [chatPanelCollapsed, setChatPanelCollapsed] = useState<boolean>(() => {
     try {
@@ -331,13 +404,9 @@ export default function App() {
     }
   });
   const [scultaVersion, setScultaVersion] = useState<string>("");
-  const [activeEngine, setActiveEngine] = useState<ModelingEngine>(() => {
-    try {
-      return window.localStorage.getItem(ACTIVE_ENGINE_STORAGE_KEY) === "bob" ? "bob" : "sculta";
-    } catch {
-      return "sculta";
-    }
-  });
+  const [activeEngine, setActiveEngine] = useState<ModelingEngine>(
+    initialBootRef.current.activeTabRecord.engine
+  );
   const [enginesStatus, setEnginesStatus] = useState<EnginesStatus | null>(null);
   const [switchingEngine, setSwitchingEngine] = useState(false);
   const [bobSnapshot, setBobSnapshot] = useState<BobSnapshot | null>(null);
@@ -431,6 +500,7 @@ export default function App() {
       const status = await switchModelingEngine(nextEngine);
       setEnginesStatus(status);
       setActiveEngine(nextEngine);
+      updateActiveProjectTabMeta({ engine: nextEngine });
       setSelectedPart(null);
       setViewportMode("3d");
       if (nextEngine === "bob") {
@@ -458,7 +528,7 @@ export default function App() {
     }
   };
 
-  const handleRunBobCode = async (overrideCode?: string) => {
+  const handleRunBobCode = async (overrideCode?: string, params?: Record<string, string>) => {
     const code = overrideCode ?? latestBobCodeRef.current ?? bobCodeDraft;
     if (!code.trim() || bobEvalBusy) return;
     const prevEntry: BobHistoryEntry | null = bobSnapshotRef.current
@@ -469,7 +539,7 @@ export default function App() {
     const evalStartedAt = Date.now();
     try {
       const next = await enqueueBobMutation(() =>
-        evalBobScript({ code, strict: strictMode })
+        evalBobScript({ code, strict: strictMode, params })
       );
       if (prevEntry && prevEntry.code !== next.code && next.observation.ok) {
         setBobUndoStack((prev) => [...prev.slice(-39), prevEntry]);
@@ -727,8 +797,10 @@ export default function App() {
   const [skillInfo, setSkillInfo] = useState<SkillInfo | null>(null);
   const [skillLoading, setSkillLoading] = useState(false);
 
-  const [threads, setThreads] = useState<ChatThread[]>(() => loadStoredThreads());
-  const [activeThreadId, setActiveThreadId] = useState<string>(() => createThreadId());
+  const [threads, setThreads] = useState<ChatThread[]>(initialThreadsRef.current || []);
+  const [activeThreadId, setActiveThreadId] = useState<string>(
+    initialBootRef.current.activeTabRecord.activeThreadId
+  );
   const activeThreadIdRef = useRef<string>(activeThreadId);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [chatInput, setChatInput] = useState("");
@@ -766,8 +838,8 @@ export default function App() {
 
   const [modelLibrary, setModelLibrary] = useState<ModelProject[]>(() => loadModelLibrary());
   const [libraryOpen, setLibraryOpen] = useState<boolean>(() => loadLibraryPanelOpen());
-  const [activeLibraryProjectId, setActiveLibraryProjectId] = useState<string | null>(() =>
-    loadActiveLibraryProjectId()
+  const [activeLibraryProjectId, setActiveLibraryProjectId] = useState<string | null>(
+    initialBootRef.current.activeTabRecord.activeLibraryProjectId
   );
   const [loadingProjectId, setLoadingProjectId] = useState<string | null>(null);
   const modelLibraryRef = useRef<ModelProject[]>(modelLibrary);
@@ -891,6 +963,233 @@ export default function App() {
   useEffect(() => {
     activeTabRef.current = activeTab;
   }, [activeTab]);
+
+  useEffect(() => {
+    projectTabsRef.current = projectTabs;
+    saveStoredProjectTabs(projectTabs);
+  }, [projectTabs]);
+
+  useEffect(() => {
+    activeProjectIdRef.current = activeProjectId;
+    saveActiveProjectTabId(activeProjectId);
+  }, [activeProjectId]);
+
+
+  const activeProjectRecord =
+    projectTabs.find((tab) => tab.id === activeProjectId) || projectTabs[0];
+  const activeProjectThreadIdSet = new Set(activeProjectRecord?.threadIds || []);
+  const visibleThreads = threads.filter((th) => activeProjectThreadIdSet.has(th.id));
+
+  const updateActiveProjectTabMeta = (
+    patch: Partial<Omit<ProjectTabRecord, "id" | "sessionId" | "createdAt">>,
+    targetTabId?: string
+  ) => {
+    const id = targetTabId || activeProjectIdRef.current;
+    setProjectTabs((prev) =>
+      prev.map((tab) =>
+        tab.id === id ? { ...tab, ...patch, updatedAt: Date.now() } : tab
+      )
+    );
+  };
+
+  const captureCurrentProjectCache = (): ProjectRuntimeCache => ({
+    snapshot: snapshotRef.current,
+    codeDraft: latestScultaCodeRef.current,
+    bobSnapshot: bobSnapshotRef.current,
+    bobCodeDraft: latestBobCodeRef.current,
+    sceneHistory: [...sceneHistoryRef.current],
+    sceneRedoHistory: [...sceneRedoHistoryRef.current],
+    bobHistory: [...bobHistoryRef.current],
+    bobRedoHistory: [...bobRedoHistoryRef.current],
+    messages: [...messages],
+    chatInput,
+    chatAttachments: [...chatAttachments],
+    assemblyParentsByEngine: {
+      sculta: { ...assemblyParentsByEngine.sculta },
+      bob: { ...assemblyParentsByEngine.bob },
+    },
+    viewportMode,
+    renderView,
+    bobPngSource,
+    selectedPart,
+    strictMode,
+    codeError,
+    importNotice,
+    lastElapsedMs,
+    activeLibraryProjectId: activeLibraryProjectIdRef.current,
+    activeThreadId: activeThreadIdRef.current,
+    activeTab: activeTabRef.current,
+  });
+
+  const applyProjectCacheToState = (tab: ProjectTabRecord, cached?: ProjectRuntimeCache) => {
+    const nextSnapshot = cached?.snapshot ?? null;
+    const nextCode = cached?.codeDraft ?? nextSnapshot?.code ?? "";
+    snapshotRef.current = nextSnapshot;
+    latestScultaCodeRef.current = nextCode;
+    latestScultaUnitRef.current = (nextSnapshot?.unit || tab.unit || "mm") as ScultaUnit;
+    setSnapshot(nextSnapshot);
+    setCodeDraft(nextCode);
+
+    const nextBobSnapshot = cached?.bobSnapshot ?? null;
+    const nextBobCode = cached?.bobCodeDraft ?? nextBobSnapshot?.code ?? "";
+    bobSnapshotRef.current = nextBobSnapshot;
+    latestBobCodeRef.current = nextBobCode;
+    setBobSnapshot(nextBobSnapshot);
+    setBobCodeDraft(nextBobCode);
+
+    setSceneUndoStack(cached?.sceneHistory ?? []);
+    setSceneRedoStack(cached?.sceneRedoHistory ?? []);
+    setBobUndoStack(cached?.bobHistory ?? []);
+    setBobRedoStack(cached?.bobRedoHistory ?? []);
+
+    const nextThreadId = cached?.activeThreadId || tab.activeThreadId || createProjectThreadId();
+    activeThreadIdRef.current = nextThreadId;
+    setActiveThreadId(nextThreadId);
+    setMessages(cached?.messages ?? []);
+    setChatInput(cached?.chatInput ?? "");
+    setChatAttachments(cached?.chatAttachments ?? []);
+
+    const nextAssembly = cached?.assemblyParentsByEngine ?? { sculta: {}, bob: {} };
+    setAssemblyParentsByEngine(nextAssembly);
+
+    setViewportMode(cached?.viewportMode ?? "3d");
+    setRenderView(cached?.renderView ?? "quad");
+    setBobPngSource(cached?.bobPngSource ?? "views");
+    setSelectedPart(cached?.selectedPart ?? null);
+    setStrictMode(cached?.strictMode ?? true);
+    setCodeError(cached?.codeError ?? null);
+    setImportNotice(cached?.importNotice ?? null);
+    setLastElapsedMs(cached?.lastElapsedMs ?? null);
+    setLastAgentOutcome(null);
+    setModelingProgress(null);
+    setStreamingStatus(null);
+    setLiveToolTrace([]);
+    setStreamingNewParts([]);
+
+    const nextLibId = cached?.activeLibraryProjectId ?? tab.activeLibraryProjectId ?? null;
+    activeLibraryProjectIdRef.current = nextLibId;
+    setActiveLibraryProjectId(nextLibId);
+
+    setActiveEngine(tab.engine);
+    if (cached?.activeTab) {
+      setActiveTab(cached.activeTab);
+    }
+  };
+
+  const hydrateProjectTabFromBackend = (tab: ProjectTabRecord) => {
+    const reqTabId = tab.id;
+    const reqSessionId = tab.sessionId;
+    if (tab.engine === "bob") {
+      void fetchBobState()
+        .then((snap) => {
+          if (activeProjectIdRef.current !== reqTabId || getSessionId() !== reqSessionId) return;
+          applyBobSnapshot(snap);
+        })
+        .catch(() => {});
+    } else {
+      void fetchState()
+        .then((snap) => {
+          if (activeProjectIdRef.current !== reqTabId || getSessionId() !== reqSessionId) return;
+          applySnapshot(snap);
+        })
+        .catch(() => {});
+    }
+  };
+
+  const handleSwitchProjectTab = (targetTabId: string) => {
+    if (targetTabId === activeProjectIdRef.current) return;
+    if (chatLoading || evalBusy || bobEvalBusy || switchingEngine || loadingProjectId) {
+      showViewportNotice(
+        t("当前工程正在运行中，请先停止或等待完成后切换标签页。", "Current project is busy. Stop or wait before switching tabs."),
+        3500
+      );
+      return;
+    }
+    const targetTab = projectTabsRef.current.find((tab) => tab.id === targetTabId);
+    if (!targetTab) return;
+
+    // Save outgoing tab snapshot & editor state cleanly in its own isolated slot
+    projectCachesRef.current.set(activeProjectIdRef.current, captureCurrentProjectCache());
+
+    // Switch backend session ID synchronously before triggering any reads/renders
+    setActiveSessionId(targetTab.sessionId);
+    activeProjectIdRef.current = targetTab.id;
+    setActiveProjectId(targetTab.id);
+
+    const cached = projectCachesRef.current.get(targetTab.id);
+    applyProjectCacheToState(targetTab, cached);
+    if (!cached || (!cached.snapshot && targetTab.engine === "sculta") || (!cached.bobSnapshot && targetTab.engine === "bob")) {
+      hydrateProjectTabFromBackend(targetTab);
+    }
+  };
+
+  const handleCreateProjectTab = () => {
+    if (chatLoading || evalBusy || bobEvalBusy || switchingEngine || loadingProjectId) {
+      showViewportNotice(
+        t("当前工程正在运行中，请先停止或等待完成后新建标签页。", "Current project is busy. Wait before opening a new tab."),
+        3500
+      );
+      return;
+    }
+    if (projectTabsRef.current.length >= 12) {
+      showViewportNotice(t("最多同时打开 12 个工程标签页。", "Maximum 12 open project tabs."), 3000);
+      return;
+    }
+    projectCachesRef.current.set(activeProjectIdRef.current, captureCurrentProjectCache());
+    const newTab = createProjectTab({
+      engine: activeEngine,
+      existingTabs: projectTabsRef.current,
+      threadIds: [],
+    });
+    const nextTabs = [...projectTabsRef.current, newTab];
+    projectTabsRef.current = nextTabs;
+    setProjectTabs(nextTabs);
+
+    setActiveSessionId(newTab.sessionId);
+    activeProjectIdRef.current = newTab.id;
+    setActiveProjectId(newTab.id);
+    applyProjectCacheToState(newTab, undefined);
+    hydrateProjectTabFromBackend(newTab);
+  };
+
+  const handleCloseProjectTab = (tabId: string) => {
+    if (projectTabsRef.current.length <= 1) return;
+    if (tabId === activeProjectIdRef.current && (chatLoading || evalBusy || bobEvalBusy || switchingEngine || loadingProjectId)) {
+      showViewportNotice(
+        t("当前工程正在运行中，请先停止后再关闭该标签页。", "Stop the active task before closing this tab."),
+        3500
+      );
+      return;
+    }
+    const idx = projectTabsRef.current.findIndex((tab) => tab.id === tabId);
+    if (idx === -1) return;
+    const nextTabs = projectTabsRef.current.filter((tab) => tab.id !== tabId);
+    projectCachesRef.current.delete(tabId);
+    projectTabsRef.current = nextTabs;
+    setProjectTabs(nextTabs);
+
+    if (tabId === activeProjectIdRef.current) {
+      const neighbor = nextTabs[Math.min(idx, nextTabs.length - 1)] || nextTabs[0];
+      setActiveSessionId(neighbor.sessionId);
+      activeProjectIdRef.current = neighbor.id;
+      setActiveProjectId(neighbor.id);
+      const cached = projectCachesRef.current.get(neighbor.id);
+      applyProjectCacheToState(neighbor, cached);
+      if (!cached) {
+        hydrateProjectTabFromBackend(neighbor);
+      }
+    }
+  };
+
+  const handleRenameProjectTab = (tabId: string, nextTitle: string) => {
+    const trimmed = nextTitle.trim();
+    if (!trimmed) return;
+    setProjectTabs((prev) =>
+      prev.map((tab) =>
+        tab.id === tabId ? { ...tab, title: trimmed.slice(0, 48), updatedAt: Date.now() } : tab
+      )
+    );
+  };
 
   const refreshModelQuota = async () => {
     setLoadingQuota(true);
@@ -1080,6 +1379,10 @@ export default function App() {
 
     activeLibraryProjectIdRef.current = saved.id;
     setActiveLibraryProjectId(saved.id);
+    updateActiveProjectTabMeta({
+      activeLibraryProjectId: saved.id,
+      ...(options?.explicitTitle?.trim() ? { title: saved.title } : {}),
+    });
     // Capture a fresh frame shortly after Three.js finishes rendering any newly loaded GLB
     scheduleThumbnailCapture(saved.id);
 
@@ -1096,11 +1399,62 @@ export default function App() {
 
   const handleOpenLibraryProject = async (project: ModelProject) => {
     if (chatLoading || evalBusy || bobEvalBusy || switchingEngine || loadingProjectId) return;
+
+    // If this library project is already open in a tab, switch straight to it
+    const existingTab = projectTabsRef.current.find(
+      (tab) => tab.activeLibraryProjectId === project.id
+    );
+    if (existingTab) {
+      if (existingTab.id !== activeProjectIdRef.current) {
+        handleSwitchProjectTab(existingTab.id);
+      }
+      showViewportNotice(
+        t(`已切换至已打开的工程标签「${existingTab.title}」`, `Switched to open tab "${existingTab.title}"`),
+        2600
+      );
+      return;
+    }
+
+    // Open in a brand-new independent tab if the current tab already has content
+    const currentHasContent = Boolean(
+      (snapshotRef.current?.code || latestScultaCodeRef.current || "").trim() ||
+        (bobSnapshotRef.current?.code || latestBobCodeRef.current || "").trim() ||
+        messages.length > 0
+    );
+    let targetTabId = activeProjectIdRef.current;
+    if (currentHasContent && projectTabsRef.current.length < 12) {
+      projectCachesRef.current.set(activeProjectIdRef.current, captureCurrentProjectCache());
+      const newTab = createProjectTab({
+        title: project.title,
+        engine: project.engine,
+        unit: project.unit || (project.engine === "bob" ? "m" : "mm"),
+        activeLibraryProjectId: project.id,
+        existingTabs: projectTabsRef.current,
+        threadIds: project.threadId ? [project.threadId] : [],
+      });
+      const nextTabs = [...projectTabsRef.current, newTab];
+      projectTabsRef.current = nextTabs;
+      setProjectTabs(nextTabs);
+      setActiveSessionId(newTab.sessionId);
+      activeProjectIdRef.current = newTab.id;
+      setActiveProjectId(newTab.id);
+      targetTabId = newTab.id;
+      applyProjectCacheToState(newTab, undefined);
+    } else {
+      updateActiveProjectTabMeta({
+        title: project.title,
+        engine: project.engine,
+        unit: project.unit || (project.engine === "bob" ? "m" : "mm"),
+        activeLibraryProjectId: project.id,
+        ...(project.threadId ? { threadIds: Array.from(new Set([...(activeProjectRecord?.threadIds || []), project.threadId])) } : {}),
+      });
+    }
+
     setLoadingProjectId(project.id);
     setCodeError(null);
     setImportNotice(null);
     try {
-      if (project.engine !== activeEngine) {
+      if (project.engine !== activeEngine || currentHasContent) {
         setSwitchingEngine(true);
         try {
           const status = await switchModelingEngine(project.engine);
@@ -1121,6 +1475,7 @@ export default function App() {
           activeThreadIdRef.current = foundThread.id;
           setActiveThreadId(foundThread.id);
           setMessages(foundThread.messages);
+          updateActiveProjectTabMeta({ activeThreadId: foundThread.id }, targetTabId);
         }
       }
 
@@ -1238,7 +1593,11 @@ export default function App() {
     saveStoredThreads(threads);
   }, [threads]);
 
-  const syncThreadMessages = (threadId: string, nextMessages: ChatMessage[]) => {
+  const syncThreadMessages = (
+    threadId: string,
+    nextMessages: ChatMessage[],
+    ownerTabId?: string
+  ) => {
     if (nextMessages.length === 0) return;
     const now = Date.now();
     const title = deriveThreadTitle(nextMessages);
@@ -1254,6 +1613,21 @@ export default function App() {
       updated[idx] = { ...updated[idx], title, updatedAt: now, messages: nextMessages };
       return updated;
     });
+    const tabId = ownerTabId || activeProjectIdRef.current;
+    setProjectTabs((prev) =>
+      prev.map((tab) =>
+        tab.id === tabId
+          ? {
+              ...tab,
+              activeThreadId: threadId,
+              threadIds: tab.threadIds.includes(threadId)
+                ? tab.threadIds
+                : [threadId, ...tab.threadIds],
+              updatedAt: now,
+            }
+          : tab
+      )
+    );
   };
 
   const applySnapshot = (
@@ -2365,6 +2739,7 @@ export default function App() {
     const nextId = createThreadId();
     activeThreadIdRef.current = nextId;
     setActiveThreadId(nextId);
+    updateActiveProjectTabMeta({ activeThreadId: nextId });
     setMessages([]);
   };
 
@@ -2373,19 +2748,27 @@ export default function App() {
     if (messages.length > 0) {
       syncThreadMessages(activeThreadId, messages);
     }
-    const found = threads.find((t) => t.id === threadId);
+    const found = visibleThreads.find((t) => t.id === threadId);
     if (!found) return;
     activeThreadIdRef.current = found.id;
     setActiveThreadId(found.id);
+    updateActiveProjectTabMeta({ activeThreadId: found.id });
     setMessages(found.messages);
   };
 
   const handleDeleteThread = (threadId: string) => {
     setThreads((prev) => prev.filter((t) => t.id !== threadId));
+    setProjectTabs((prev) =>
+      prev.map((tab) => ({
+        ...tab,
+        threadIds: tab.threadIds.filter((id) => id !== threadId),
+      }))
+    );
     if (threadId === activeThreadId) {
       const nextId = createThreadId();
       activeThreadIdRef.current = nextId;
       setActiveThreadId(nextId);
+      updateActiveProjectTabMeta({ activeThreadId: nextId });
       setMessages([]);
     }
   };
@@ -2394,13 +2777,23 @@ export default function App() {
     const currentId = activeThreadId;
     setMessages([]);
     setThreads((prev) => prev.filter((t) => t.id !== currentId));
+    setProjectTabs((prev) =>
+      prev.map((tab) =>
+        tab.id === activeProjectIdRef.current
+          ? { ...tab, threadIds: tab.threadIds.filter((id) => id !== currentId) }
+          : tab
+      )
+    );
     const nextId = createThreadId();
     activeThreadIdRef.current = nextId;
     setActiveThreadId(nextId);
+    updateActiveProjectTabMeta({ activeThreadId: nextId });
   };
 
   const handleMentionPart = (partName: string) => {
     setSelectedPart(partName);
+    setChatPanelCollapsed(false);
+    setWorkspaceMenuOpen(false);
     setActiveTab("chat");
     setChatInput((prev) => {
       if (prev.includes(`@${partName}`)) return prev;
@@ -2936,8 +3329,8 @@ export default function App() {
 
   return (
     <div className="h-screen flex flex-col bg-[#F4F5F7] text-[#111827] overflow-hidden">
-      {/* Strict 3-zone Top Bar Contract */}
-      <header className="h-14 shrink-0 bg-white border-b border-[#DCE0E6] px-6 flex items-center justify-between gap-8 z-30">
+      {/* Strict 3-zone Top Bar Contract: Brand/Engine | Browser-style Project Tabs | Actions */}
+      <header className="h-14 shrink-0 bg-white border-b border-[#DCE0E6] px-4 lg:px-5 flex items-center justify-between gap-4 z-30">
         {/* Zone 1: Brand wordmark + independent engine switcher */}
         <div className="flex items-center gap-3 shrink-0">
           <button
@@ -2945,6 +3338,7 @@ export default function App() {
             onClick={() => {
               setActiveTab("chat");
               setChatPanelCollapsed(false);
+              setWorkspaceMenuOpen(false);
             }}
             className="font-display text-lg font-bold tracking-tight text-[#111827] whitespace-nowrap shrink-0"
           >
@@ -2970,39 +3364,17 @@ export default function App() {
           />
         </div>
 
-        {/* Zone 2: clean single-line navigation tabs */}
-        <nav className="flex items-center gap-6 h-full overflow-x-auto">
-          {NAV_TABS.map((tab) => {
-            const active = activeTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => {
-                  if (
-                    (tab.id === "chat" || tab.id === "image") &&
-                    activeTab === tab.id &&
-                    chatPanelCollapsed
-                  ) {
-                    setChatPanelCollapsed(false);
-                  }
-                  setActiveTab(tab.id);
-                }}
-                className={`relative h-full flex items-center text-[13px] font-medium transition-colors whitespace-nowrap shrink-0 ${
-                  active ? "text-[#111827]" : "text-[#6B7280] hover:text-[#111827]"
-                }`}
-              >
-                {isEn ? tab.labelEn : tab.label}
-                {active && (
-                  <span
-                    aria-hidden="true"
-                    className="absolute bottom-0 left-0 right-0 h-[2px] bg-[#0F766E]"
-                  />
-                )}
-              </button>
-            );
-          })}
-        </nav>
+        {/* Zone 2: Browser-style independent multi-project tabs */}
+        <ProjectTabsBar
+          tabs={projectTabs}
+          activeTabId={activeProjectId}
+          busy={chatLoading || evalBusy || bobEvalBusy || switchingEngine || Boolean(loadingProjectId)}
+          busyTabId={chatLoading || evalBusy || bobEvalBusy ? activeProjectId : null}
+          onSelectTab={handleSwitchProjectTab}
+          onNewTab={handleCreateProjectTab}
+          onCloseTab={handleCloseProjectTab}
+          onRenameTab={handleRenameProjectTab}
+        />
 
         {/* Zone 3: Engine update + Export action + settings gear */}
         <div className="flex items-center gap-2 shrink-0">
@@ -3074,7 +3446,7 @@ export default function App() {
         </div>
       </header>
 
-      {/* Main Content Area */}
+      {/* Main Content Area: Merged Left Workbench Panel + Viewport */}
       {bootError ? (
         <main className="flex-1 flex flex-col items-center justify-center p-8 text-center">
           <p className="text-sm font-medium text-[#991B1B] mb-2">{bootError}</p>
@@ -3086,41 +3458,67 @@ export default function App() {
             {t("重新加载", "Reload")}
           </button>
         </main>
-      ) : activeTab === "skill" ? (
-        <main className="flex-1 min-h-0 flex overflow-hidden">
-          {activeEngine === "bob" ? (
-            <div className="flex-1 min-h-0 overflow-hidden">
-              <BobSkillPanel />
-            </div>
-          ) : (
-            <SkillDocsView skill={skillInfo} loading={skillLoading} />
-          )}
-        </main>
       ) : (
         <main className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
-          {/* Left Workbench Panel */}
-          <aside
-            className={`relative z-20 shrink-0 border-b lg:border-b-0 lg:border-r border-[#DCE0E6] bg-white transition-[width,height] duration-150 ${
-              (activeTab === "chat" || activeTab === "image") && chatPanelCollapsed
-                ? "w-full h-10 lg:w-10 lg:h-full overflow-hidden"
-                : "w-full lg:w-[440px] h-[46%] lg:h-full overflow-hidden lg:overflow-visible"
-            }`}
-          >
-            {(activeTab === "chat" || activeTab === "image") && chatPanelCollapsed && (
+          {activeTab === "skill" ? (
+            <div className="relative flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
+              <WorkspaceToolBar
+                activeTab={activeTab}
+                menuOpen={workspaceMenuOpen}
+                onToggleMenu={() => setWorkspaceMenuOpen((prev) => !prev)}
+                onSelectTab={(tabId) => {
+                  setWorkspaceMenuOpen(false);
+                  if (tabId !== "skill") setChatPanelCollapsed(false);
+                  setActiveTab(tabId);
+                }}
+              />
+              <div className="relative flex-1 min-h-0 flex overflow-hidden">
+                {activeEngine === "bob" ? (
+                  <div className="flex-1 min-h-0 overflow-hidden">
+                    <BobSkillPanel />
+                  </div>
+                ) : (
+                  <SkillDocsView skill={skillInfo} loading={skillLoading} />
+                )}
+                {workspaceMenuOpen && (
+                  <>
+                    <button
+                      type="button"
+                      aria-label={t("关闭建模工作区", "Close workspace menu")}
+                      onClick={() => setWorkspaceMenuOpen(false)}
+                      className="absolute inset-0 z-40 bg-black/15 cursor-default"
+                    />
+                    <WorkspaceHubOverlay
+                      activeTab={activeTab}
+                      onClose={() => setWorkspaceMenuOpen(false)}
+                      onSelectTab={(tabId) => {
+                        setWorkspaceMenuOpen(false);
+                        if (tabId !== "skill") setChatPanelCollapsed(false);
+                        setActiveTab(tabId);
+                      }}
+                      className="absolute top-0 bottom-0 left-0 z-50 w-full sm:w-[360px] lg:w-[420px] border-r border-[#DCE0E6] shadow-xl"
+                    />
+                  </>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="flex-1 min-w-0 min-h-0 flex flex-col lg:flex-row overflow-hidden">
+              {/* Merged Tool Workbench Panel (Hub Overlay + Top Icon Switcher + Active Panel) */}
+              <aside
+                className={`relative z-20 shrink-0 flex flex-col border-b lg:border-b-0 lg:border-r border-[#DCE0E6] bg-white transition-[width,height] duration-150 ${
+                  chatPanelCollapsed
+                    ? "w-full h-10 lg:w-10 lg:h-full overflow-hidden"
+                    : "w-full lg:w-[420px] h-[46%] lg:h-full overflow-hidden lg:overflow-visible"
+                }`}
+              >
+            {chatPanelCollapsed ? (
               <button
                 type="button"
                 onClick={() => setChatPanelCollapsed(false)}
                 className="w-full h-full flex lg:flex-col items-center justify-center lg:justify-start gap-2 lg:gap-3 px-4 lg:px-0 lg:py-3.5 text-[#4B5563] hover:text-[#0F766E] hover:bg-[#F0FDFA]/60 transition-colors"
-                title={
-                  activeTab === "image"
-                    ? t("展开图片建模面板", "Expand Image Modeling panel")
-                    : t("展开 Sculta 文本建模面板", "Expand Sculta Text Modeling panel")
-                }
-                aria-label={
-                  activeTab === "image"
-                    ? t("展开图片建模面板", "Expand Image Modeling panel")
-                    : t("展开 Sculta 文本建模面板", "Expand Sculta Text Modeling panel")
-                }
+                title={t("展开工作面板", "Expand workbench panel")}
+                aria-label={t("展开工作面板", "Expand workbench panel")}
               >
                 <QiSidebarLeftOpen size={16} optical className="shrink-0" />
                 {chatLoading && (
@@ -3131,11 +3529,46 @@ export default function App() {
                     ? t("建模中...", "Generating...")
                     : activeTab === "image"
                       ? t("展开图片建模", "Expand Image")
-                      : t("展开文本建模", "Expand Text")}
+                      : activeTab === "code"
+                        ? t("展开代码编辑", "Expand Code")
+                        : activeTab === "inspect"
+                          ? t("展开几何检查", "Expand Inspect")
+                          : t("展开文本建模", "Expand Text")}
                 </span>
               </button>
+            ) : (
+              <>
+                <WorkspaceToolBar
+                  activeTab={activeTab}
+                  menuOpen={workspaceMenuOpen}
+                  onToggleMenu={() => setWorkspaceMenuOpen((prev) => !prev)}
+                  onSelectTab={(tabId) => {
+                    setWorkspaceMenuOpen(false);
+                    setActiveTab(tabId);
+                  }}
+                  onCollapse={() => {
+                    setWorkspaceMenuOpen(false);
+                    setChatPanelCollapsed(true);
+                  }}
+                />
+                {workspaceMenuOpen && (
+                  <WorkspaceHubOverlay
+                    activeTab={activeTab}
+                    onClose={() => setWorkspaceMenuOpen(false)}
+                    onSelectTab={(tabId) => {
+                      setWorkspaceMenuOpen(false);
+                      setActiveTab(tabId);
+                    }}
+                    onCollapse={() => {
+                      setWorkspaceMenuOpen(false);
+                      setChatPanelCollapsed(true);
+                    }}
+                  />
+                )}
+              </>
             )}
-            <div className={activeTab === "image" && !chatPanelCollapsed ? "h-full" : "hidden"}>
+            <div className={chatPanelCollapsed ? "hidden" : "relative flex-1 min-h-0 overflow-hidden lg:overflow-visible"}>
+            <div className={activeTab === "image" ? "h-full" : "hidden"}>
               <ImageModelingPanel
                 engine={activeEngine}
                 loading={chatLoading}
@@ -3154,7 +3587,7 @@ export default function App() {
                 selectedPart={selectedPart}
                 hasThreadMessages={messages.length > 0}
                 lastRunOutcome={lastAgentOutcome}
-                threads={threads}
+                threads={visibleThreads}
                 activeThreadId={activeThreadId}
                 onNewThread={() => {
                   setLastAgentOutcome(null);
@@ -3163,24 +3596,25 @@ export default function App() {
                 onSelectThread={(threadId) => {
                   setLastAgentOutcome(null);
                   handleSelectThread(threadId);
+                  setWorkspaceMenuOpen(false);
                   setChatPanelCollapsed(false);
                   setActiveTab("chat");
                 }}
                 onDeleteThread={handleDeleteThread}
-                onCollapse={() => setChatPanelCollapsed(true)}
                 onGenerate={(prompt, images) => void handleSendMessage(prompt, images)}
                 onStop={handleStopModeling}
                 onOpenTextModeling={() => {
+                  setWorkspaceMenuOpen(false);
                   setChatPanelCollapsed(false);
                   setActiveTab("chat");
                   setFocusComposerTick((n) => n + 1);
                 }}
               />
             </div>
-            <div className={activeTab === "chat" && !chatPanelCollapsed ? "h-full" : "hidden"}>
+            <div className={activeTab === "chat" ? "h-full" : "hidden"}>
               <AgentPanel
                 messages={messages}
-                threads={threads}
+                threads={visibleThreads}
                 activeThreadId={activeThreadId}
                 threadReferenceImages={latestThreadReferenceImages}
                 input={chatInput}
@@ -3285,7 +3719,6 @@ export default function App() {
                     setEvalBusy(false);
                   }
                 }}
-                onCollapse={() => setChatPanelCollapsed(true)}
               />
             </div>
             {activeTab === "code" &&
@@ -3299,7 +3732,7 @@ export default function App() {
                     latestBobCodeRef.current = val;
                     setBobCodeDraft(val);
                   }}
-                  onRun={() => void handleRunBobCode()}
+                  onRun={(params) => void handleRunBobCode(undefined, params)}
                   onRender={(q) => void handleRenderBob(q)}
                   onClear={() => {
                     const prevEntry: BobHistoryEntry | null =
@@ -3377,12 +3810,14 @@ export default function App() {
                   onFlattenAssembly={handleFlattenAssembly}
                 />
               ))}
+            </div>
           </aside>
 
           {/* Right Live 3D / Studio PNG / Blueprint SVG Viewport + Persistent Model Library */}
           <div className="flex-1 min-w-0 min-h-0 flex flex-row relative overflow-hidden">
             <section className="flex-1 min-w-0 min-h-0 flex">
               <Viewport3D
+                projectKey={activeProjectId}
                 actionsRef={viewportActionsRef}
                 mode={viewportMode}
                 onModeChange={(nextMode) => {
@@ -3497,6 +3932,8 @@ export default function App() {
               onRefreshThumbnail={handleRefreshLibraryThumbnail}
             />
           </div>
+          </div>
+          )}
         </main>
       )}
     </div>

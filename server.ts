@@ -49,6 +49,8 @@ const ALLOWED_MODELS = new Set([
 const ALLOWED_THINKING_LEVELS = new Set(["minimal", "low", "medium"]);
 const ALLOWED_UNITS = new Set(["m", "cm", "mm", "um", "in", "ft"]);
 const ALLOWED_VIEWS = new Set(["quad", "front", "back", "right", "left", "top", "iso"]);
+const ALLOWED_RENDER_MODES = new Set(["shaded", "section", "wire", "scale"]);
+const ALLOWED_LINT_PROFILES = new Set(["general", "mechanical", "print"]);
 const ALLOWED_TOPICS = new Set(["deform", "curves", "uv", "remesh", "scene"]);
 const ALLOWED_ASSET_EXTS = new Set([".glb", ".obj", ".stl"]);
 const MAX_ASSETS_PER_SESSION = 6;
@@ -394,6 +396,8 @@ interface SnapshotPayload {
   revision: number;
   observation: ScultaObservation;
   lint: ScultaLintReport | null;
+  lintProfile?: "general" | "mechanical" | "print";
+  consumedHelpers?: string[];
   featuresByPart: Record<string, ScultaFeaturesResult>;
   glbAvailable: boolean;
   assets: string[];
@@ -888,16 +892,26 @@ async function getOrCreateSession(req: Request): Promise<SessionRecord> {
   return rec;
 }
 
-function buildSnapshot(rec: SessionRecord, options?: { compact?: boolean }): SnapshotPayload {
+function buildSnapshot(
+  rec: SessionRecord,
+  options?: { compact?: boolean; lintProfile?: "general" | "mechanical" | "print" }
+): SnapshotPayload {
   const observation = rec.session.inspect();
   const compact = options?.compact === true;
+  const lintProfile = options?.lintProfile || "general";
   let lint: ScultaLintReport | null = null;
+  let consumedHelpers: string[] = [];
   const partNames = Object.keys(observation.parts || {});
   if (!compact && partNames.length > 0) {
     try {
-      lint = rec.session.lint();
+      lint = rec.session.lint({ profile: lintProfile });
     } catch {
       lint = null;
+    }
+    try {
+      consumedHelpers = rec.session.syncStatus().consumed_helpers || [];
+    } catch {
+      consumedHelpers = [];
     }
   }
   const featuresByPart: Record<string, ScultaFeaturesResult> = {};
@@ -916,6 +930,8 @@ function buildSnapshot(rec: SessionRecord, options?: { compact?: boolean }): Sna
     revision: rec.revision,
     observation,
     lint,
+    lintProfile,
+    consumedHelpers,
     featuresByPart,
     glbAvailable: partNames.length > 0,
     assets: Array.from(rec.assets.keys()),
@@ -1185,7 +1201,8 @@ const SCULTA_TOOLS = [
       properties: {
         code: {
           type: "string",
-          description: "Sculta-Pipe 脚本代码（Z-up，支持多行管道 |、def 宏、列表推导式）。",
+          description:
+            "Sculta-Pipe 脚本代码（Z-up，支持多行管道 |、def 宏、比较/条件表达式 a if c else b 以及带过滤列表推导 [e for i in range(n) if c]）。",
         },
         replace: {
           type: "boolean",
@@ -1269,6 +1286,14 @@ const SCULTA_TOOLS = [
         view: {
           type: "string",
           description: "当 format 为 png 时使用的视角：quad | iso | front | back | left | right | top。",
+        },
+        mode: {
+          type: "string",
+          description: "可选诊断模式（仅 format=png）：shaded | section | wire | scale。",
+        },
+        transparent: {
+          type: "boolean",
+          description: "可选透明底背景（仅 format=png）。",
         },
       },
       required: ["format"],
@@ -2375,6 +2400,30 @@ app.get("/api/state", async (req: Request, res: Response) => {
   }
 });
 
+app.post("/api/sculta/lint", async (req: Request, res: Response) => {
+  try {
+    const rec = await getOrCreateSession(req);
+    const rawProfile = typeof req.body?.profile === "string" ? req.body.profile.toLowerCase() : "general";
+    const profile = (
+      ALLOWED_LINT_PROFILES.has(rawProfile) ? rawProfile : "general"
+    ) as "general" | "mechanical" | "print";
+    const obs = rec.session.inspect();
+    const hasParts = Object.keys(obs.parts || {}).length > 0;
+    const lint = hasParts ? rec.session.lint({ profile }) : null;
+    let consumedHelpers: string[] = [];
+    if (hasParts) {
+      try {
+        consumedHelpers = rec.session.syncStatus().consumed_helpers || [];
+      } catch {
+        consumedHelpers = [];
+      }
+    }
+    res.json({ ok: true, profile, lint, consumedHelpers });
+  } catch (err) {
+    res.status(500).json({ error: getErrorMessage(err) });
+  }
+});
+
 app.post("/api/sculta/reset", async (req: Request, res: Response) => {
   try {
     const rec = await getOrCreateSession(req);
@@ -2866,18 +2915,23 @@ app.get("/api/sculta/export/:format", async (req: Request, res: Response) => {
     }
 
     if (formatRaw === "png") {
+      const modeRaw = typeof req.query.mode === "string" ? req.query.mode.toLowerCase() : "shaded";
+      const mode = ALLOWED_RENDER_MODES.has(modeRaw) ? modeRaw : "shaded";
+      const transparent = req.query.transparent === "1" || req.query.transparent === "true";
       const pngBytes = rec.session.exportViewPngBytes({
         scene: !part,
         part,
         view,
         size,
-        labels: true,
-        transparent: false,
+        mode,
+        labels: !transparent,
+        transparent,
       });
       res.setHeader("Content-Type", "image/png");
       res.setHeader("Cache-Control", "no-store");
       if (download) {
-        res.setHeader("Content-Disposition", `attachment; filename="sculta-${view}.png"`);
+        const suffix = mode !== "shaded" ? `-${mode}` : "";
+        res.setHeader("Content-Disposition", `attachment; filename="sculta-${view}${suffix}.png"`);
       }
       res.send(Buffer.from(pngBytes));
       return;
@@ -3434,8 +3488,20 @@ async function handleAgentChatRequest(req: Request, res: Response, streamMode: b
               typeof rawArgs.view === "string" && ALLOWED_VIEWS.has(rawArgs.view)
                 ? rawArgs.view
                 : "quad";
-            const png = rec.session.exportViewPngBytes({ scene: true, view: v, size: 512 });
-            resultObj = { ok: true, format: "png", view: v, bytes: png.byteLength };
+            const mode =
+              typeof rawArgs.mode === "string" && ALLOWED_RENDER_MODES.has(rawArgs.mode.toLowerCase())
+                ? rawArgs.mode.toLowerCase()
+                : "shaded";
+            const transparent = rawArgs.transparent === true;
+            const png = rec.session.exportViewPngBytes({
+              scene: true,
+              view: v,
+              size: 512,
+              mode,
+              labels: !transparent,
+              transparent,
+            });
+            resultObj = { ok: true, format: "png", view: v, mode, transparent, bytes: png.byteLength };
           } else if (["glb", "step", "3mf", "stl", "obj"].includes(fmtRaw)) {
             const bytes = rec.session.exportSceneBytes(fmtRaw as ScultaExportFormat);
             resultObj = { ok: true, format: fmtRaw, bytes: bytes.byteLength };

@@ -1,4 +1,6 @@
+import { useState } from "react";
 import { QiCircleCheck, QiRotateCw, QiTriangleWarning } from "qingicon-react";
+import { inspectBobAsset } from "../lib/bobApi";
 import { useI18n } from "../lib/i18n";
 import type { BobSnapshot } from "../types";
 
@@ -10,8 +12,28 @@ interface BobInspectPanelProps {
 
 export function BobInspectPanel({ snapshot, busy, onRefresh }: BobInspectPanelProps) {
   const { t } = useI18n();
+  const [inspectingAsset, setInspectingAsset] = useState<string | null>(null);
+  const [assetDiagnostics, setAssetDiagnostics] = useState<{
+    filename: string;
+    data: Record<string, unknown>;
+  } | null>(null);
   const obs = snapshot?.observation;
   const parts = obs?.parts ? Object.entries(obs.parts) : [];
+
+  const handleInspectAsset = async (asset: string) => {
+    setInspectingAsset(asset);
+    try {
+      const res = await inspectBobAsset(asset);
+      setAssetDiagnostics({ filename: res.filename, data: res.diagnostics });
+    } catch (err) {
+      setAssetDiagnostics({
+        filename: asset,
+        data: { error: err instanceof Error ? err.message : t("检查失败", "Inspection failed") },
+      });
+    } finally {
+      setInspectingAsset(null);
+    }
+  };
 
   return (
     <div className="flex flex-col h-full bg-white">
@@ -108,20 +130,35 @@ export function BobInspectPanel({ snapshot, busy, onRefresh }: BobInspectPanelPr
         )}
 
         {snapshot?.assets && snapshot.assets.length > 0 && (
-          <div className="pt-2 border-t border-[#EEF0F3]">
-            <div className="text-[11px] font-medium text-[#6B7280] mb-1.5">
-              {t("已导入外部网格资产", "Imported Mesh Assets")}
+          <div className="pt-2 border-t border-[#EEF0F3] space-y-2">
+            <div className="text-[11px] font-medium text-[#6B7280]">
+              {t("已导入外部网格资产（点击体检）", "Imported Mesh Assets (click to inspect)")}
             </div>
             <div className="flex flex-wrap gap-1.5">
-              {snapshot.assets.map((asset) => (
-                <span
-                  key={asset}
-                  className="px-2 py-0.5 rounded bg-[#F3F4F6] text-[11px] font-mono text-[#374151]"
-                >
-                  {asset}
-                </span>
-              ))}
+              {snapshot.assets.map((asset) => {
+                const selected = assetDiagnostics?.filename === asset;
+                return (
+                  <button
+                    key={asset}
+                    type="button"
+                    disabled={inspectingAsset === asset}
+                    onClick={() => void handleInspectAsset(asset)}
+                    className={`px-2 py-0.5 rounded border text-[11px] font-mono transition-colors ${
+                      selected
+                        ? "bg-[#F0FDFA] border-[#0F766E]/40 text-[#0F766E]"
+                        : "bg-[#F3F4F6] border-transparent text-[#374151] hover:border-[#DCE0E6]"
+                    }`}
+                  >
+                    {inspectingAsset === asset ? `${asset} ...` : asset}
+                  </button>
+                );
+              })}
             </div>
+            {assetDiagnostics && (
+              <pre className="p-2.5 rounded-lg bg-[#FAFBFC] border border-[#DCE0E6] text-[10.5px] font-mono text-[#374151] overflow-x-auto max-h-40 whitespace-pre-wrap break-all">
+                {JSON.stringify(assetDiagnostics.data, null, 2)}
+              </pre>
+            )}
           </div>
         )}
       </div>

@@ -2,7 +2,14 @@ import { useEffect, useRef, useState } from "react";
 import { QiArrowDownBracket, QiChevronDown, QiFileArrowDown } from "qingicon-react";
 import { buildExportUrl } from "../lib/api";
 import { useI18n } from "../lib/i18n";
-import type { RenderView } from "../types";
+import type { RenderView, ScultaRenderMode } from "../types";
+
+const PNG_MODE_OPTIONS: Array<{ id: ScultaRenderMode; label: string; labelEn: string }> = [
+  { id: "shaded", label: "着色", labelEn: "Shaded" },
+  { id: "section", label: "剖切", labelEn: "Section" },
+  { id: "wire", label: "线框", labelEn: "Wire" },
+  { id: "scale", label: "比例尺", labelEn: "Scale" },
+];
 
 interface ExportMenuProps {
   disabled: boolean;
@@ -32,6 +39,8 @@ export function ExportMenu({
 }: ExportMenuProps) {
   const { isEn, t } = useI18n();
   const [open, setOpen] = useState(false);
+  const [pngMode, setPngMode] = useState<ScultaRenderMode>("shaded");
+  const [pngTransparent, setPngTransparent] = useState(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -70,11 +79,15 @@ export function ExportMenu({
       revision,
       view: format === "png" ? renderView : undefined,
       size: format === "png" ? 1024 : undefined,
+      mode: format === "png" ? pngMode : undefined,
+      transparent: format === "png" ? pngTransparent : undefined,
       download: true,
     });
     const link = document.createElement("a");
     link.href = url;
-    link.download = format === "sculta" ? "sculta-model.sculta" : `sculta-model.${format}`;
+    const modeSuffix = format === "png" && pngMode !== "shaded" ? `-${pngMode}` : "";
+    link.download =
+      format === "sculta" ? "sculta-model.sculta" : `sculta-model${modeSuffix}.${format}`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -105,21 +118,51 @@ export function ExportMenu({
             const itemDisabled =
               fmt.requiresModel ? disabled : disabled && !scriptCode?.trim();
             return (
-              <button
-                key={fmt.id}
-                type="button"
-                role="menuitem"
-                disabled={itemDisabled}
-                onClick={() => triggerDownload(fmt.id)}
-                className="w-full px-3.5 py-2 text-left hover:bg-[#F3F4F6] disabled:opacity-45 disabled:cursor-not-allowed disabled:hover:bg-transparent transition-colors flex flex-col"
-              >
-                <span className="text-xs font-medium text-[#111827]">
-                  {isEn ? fmt.labelEn : fmt.label}
-                </span>
-                <span className="text-[11px] text-[#6B7280]">
-                  {isEn ? fmt.descEn : fmt.desc}
-                </span>
-              </button>
+              <div key={fmt.id}>
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={itemDisabled}
+                  onClick={() => triggerDownload(fmt.id)}
+                  className="w-full px-3.5 py-2 text-left hover:bg-[#F3F4F6] disabled:opacity-45 disabled:cursor-not-allowed disabled:hover:bg-transparent transition-colors flex flex-col"
+                >
+                  <span className="text-xs font-medium text-[#111827]">
+                    {isEn ? fmt.labelEn : fmt.label}
+                  </span>
+                  <span className="text-[11px] text-[#6B7280]">
+                    {isEn ? fmt.descEn : fmt.desc}
+                  </span>
+                </button>
+                {fmt.id === "png" && !disabled && (
+                  <div className="px-3.5 pb-2 pt-0.5 space-y-1.5 border-b border-[#EEF0F3]/80">
+                    <div className="grid grid-cols-4 gap-1">
+                      {PNG_MODE_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setPngMode(opt.id)}
+                          className={`py-1 rounded text-[10.5px] font-medium border transition-colors ${
+                            pngMode === opt.id
+                              ? "bg-[#F0FDFA] text-[#0F766E] border-[#0F766E]/40"
+                              : "bg-white text-[#6B7280] border-[#E5E7EB] hover:bg-[#F3F4F6]"
+                          }`}
+                        >
+                          {isEn ? opt.labelEn : opt.label}
+                        </button>
+                      ))}
+                    </div>
+                    <label className="flex items-center gap-1.5 text-[11px] text-[#4B5563] cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={pngTransparent}
+                        onChange={(e) => setPngTransparent(e.target.checked)}
+                        className="rounded border-[#D1D5DB] text-[#0F766E] focus:ring-[#0F766E]"
+                      />
+                      <span>{t("透明背景（无标注文字）", "Transparent background")}</span>
+                    </label>
+                  </div>
+                )}
+              </div>
             );
           })}
 

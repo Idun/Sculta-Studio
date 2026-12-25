@@ -129,6 +129,7 @@ interface Viewport3DProps {
   pngUrlOverride?: string;
   svgUrlOverride?: string;
   engineLabel?: string;
+  projectKey?: string;
   raytraceToggle?: {
     active: boolean;
     available: boolean;
@@ -311,6 +312,7 @@ export function Viewport3D({
   pngUrlOverride,
   svgUrlOverride,
   engineLabel = "Sculta",
+  projectKey = "default",
   raytraceToggle,
 }: Viewport3DProps) {
   const { isEn, t } = useI18n();
@@ -369,7 +371,8 @@ export function Viewport3D({
   const dragJustEndedRef = useRef(false);
   const transformModeRef = useRef<GizmoTransformMode | null>(null);
   const skipGlbReloadRevisionsRef = useRef<Set<number>>(new Set());
-  const prevGlbSourceKeyRef = useRef<"sculta" | "bob" | null>(null);
+  const prevGlbSourceKeyRef = useRef<string | null>(null);
+  const prevProjectKeyRef = useRef<string>(projectKey);
   const partColorModeRef = useRef(false);
   const lastMatFrameMsRef = useRef<number>(performance.now());
   const previewThrottleTimerRef = useRef<number | null>(null);
@@ -3446,13 +3449,23 @@ export function Viewport3D({
     };
   }, []);
 
+  // Reset transient per-viewport overrides when switching to a different project tab
+  useEffect(() => {
+    if (prevProjectKeyRef.current === projectKey) return;
+    prevProjectKeyRef.current = projectKey;
+    skipGlbReloadRevisionsRef.current.clear();
+    setHiddenParts(new Set());
+    setPartMaterialOverrides({});
+    setMultiSelectedParts(new Set());
+  }, [projectKey]);
+
   // Load real GLB exported by Sculta with zero-flash swap and streaming reveal animation
   useEffect(() => {
     const group = modelGroupRef.current;
     const scene = sceneRef.current;
     if (!group || !scene) return;
 
-    const currentGlbSourceKey: "sculta" | "bob" = glbUrlOverride ? "bob" : "sculta";
+    const currentGlbSourceKey = `${projectKey}:${glbUrlOverride ? "bob" : "sculta"}`;
     if (
       glbAvailable &&
       revision > 0 &&
@@ -3910,7 +3923,7 @@ export function Viewport3D({
     return () => {
       cancelled = true;
     };
-  }, [revision, glbAvailable, glbUrlOverride]);
+  }, [revision, glbAvailable, glbUrlOverride, projectKey]);
 
   // Apply crisp dual-layer CAD selection outline + subtle emissive highlight
   useEffect(() => {

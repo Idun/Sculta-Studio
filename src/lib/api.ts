@@ -4,6 +4,9 @@ import type {
   ModelQuotaSnapshot,
   ProviderPresetId,
   RenderView,
+  ScultaLintProfile,
+  ScultaLintReport,
+  ScultaRenderMode,
   ScultaUnit,
   SkillInfo,
   StudioSnapshot,
@@ -11,11 +14,30 @@ import type {
 } from "../types";
 
 const SESSION_KEY = "sculta_studio_session_id";
+let activeSessionOverride: string | null = null;
+
+function isValidSessionId(id: string): boolean {
+  return /^[a-zA-Z0-9_-]{8,64}$/.test(id);
+}
+
+export function setActiveSessionId(sessionId: string): void {
+  const clean = sessionId.trim();
+  if (!isValidSessionId(clean)) return;
+  activeSessionOverride = clean;
+  try {
+    window.localStorage.setItem(SESSION_KEY, clean);
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 export function getSessionId(): string {
+  if (activeSessionOverride && isValidSessionId(activeSessionOverride)) {
+    return activeSessionOverride;
+  }
   try {
     let existing = window.localStorage.getItem(SESSION_KEY);
-    if (!existing || !/^[a-zA-Z0-9_-]{8,64}$/.test(existing)) {
+    if (!existing || !isValidSessionId(existing)) {
       existing = `s_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
       window.localStorage.setItem(SESSION_KEY, existing);
     }
@@ -173,6 +195,20 @@ export function setUnit(unit: ScultaUnit): Promise<StudioSnapshot> {
   return apiFetch<StudioSnapshot>("/api/sculta/unit", {
     method: "POST",
     body: JSON.stringify({ unit }),
+  });
+}
+
+export function runScultaLint(
+  profile: ScultaLintProfile = "general"
+): Promise<{
+  ok: boolean;
+  profile: ScultaLintProfile;
+  lint: ScultaLintReport | null;
+  consumedHelpers: string[];
+}> {
+  return apiFetch("/api/sculta/lint", {
+    method: "POST",
+    body: JSON.stringify({ profile }),
   });
 }
 
@@ -421,13 +457,22 @@ export async function streamAgentMessage(
 
 export function buildExportUrl(
   format: string,
-  options?: { revision?: number; view?: RenderView; size?: number; download?: boolean }
+  options?: {
+    revision?: number;
+    view?: RenderView;
+    size?: number;
+    mode?: ScultaRenderMode;
+    transparent?: boolean;
+    download?: boolean;
+  }
 ): string {
   const params = new URLSearchParams();
   params.set("session", getSessionId());
   if (typeof options?.revision === "number") params.set("rev", String(options.revision));
   if (options?.view) params.set("view", options.view);
   if (options?.size) params.set("size", String(options.size));
+  if (options?.mode && options.mode !== "shaded") params.set("mode", options.mode);
+  if (options?.transparent) params.set("transparent", "1");
   if (options?.download) params.set("download", "1");
   return `/api/sculta/export/${encodeURIComponent(format)}?${params.toString()}`;
 }

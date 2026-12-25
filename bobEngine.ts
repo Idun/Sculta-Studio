@@ -53,17 +53,82 @@ const ALLOWED_SPEC_TOPICS = new Set([
 ]);
 
 const ALLOWED_IMPORT_EXTS = new Set([".pipe", ".obj", ".stl"]);
+const ALLOWED_CONVERT_INPUT_EXTS = new Set([
+  ".glb",
+  ".stl",
+  ".obj",
+  ".3mf",
+  ".ply",
+  ".off",
+  ".step",
+  ".dae",
+]);
+const ALLOWED_BOB_UNITS = new Set(["m", "cm", "mm", "um", "in", "ft"]);
 const ALLOWED_EXPORT_FORMATS = new Set([
   "pipe",
   "glb",
   "stl",
   "obj",
   "3mf",
+  "step",
+  "usdz",
+  "usda",
+  "ply",
+  "off",
+  "amf",
+  "dae",
+  "x3d",
+  "wrl",
   "png",
   "svg",
   "gif",
   "y4m",
 ]);
+
+const BOB_EXPORT_MIME_MAP: Record<string, string> = {
+  glb: "model/gltf-binary",
+  stl: "model/stl",
+  obj: "text/plain; charset=utf-8",
+  "3mf": "model/3mf",
+  step: "application/step",
+  usdz: "model/vnd.usdz+zip",
+  usda: "text/plain; charset=utf-8",
+  ply: "application/octet-stream",
+  off: "text/plain; charset=utf-8",
+  amf: "application/xml; charset=utf-8",
+  dae: "model/vnd.collada+xml",
+  x3d: "model/x3d+xml",
+  wrl: "model/vrml",
+  svg: "image/svg+xml; charset=utf-8",
+};
+
+function sanitizeBobSetParams(raw: unknown): Array<[string, string]> {
+  const out: Array<[string, string]> = [];
+  if (!raw) return out;
+  const pushPair = (k: string, v: unknown) => {
+    if (out.length >= 16) return;
+    const key = k.trim();
+    if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(key)) return;
+    const val = String(v ?? "").trim();
+    if (!val || val.length > 48 || !/^-?[a-zA-Z0-9_.,()+*/\s-]+$/.test(val)) return;
+    out.push([key, val]);
+  };
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (typeof item === "string") {
+        const eq = item.indexOf("=");
+        if (eq > 0) pushPair(item.slice(0, eq), item.slice(eq + 1));
+      } else if (Array.isArray(item) && item.length === 2) {
+        pushPair(String(item[0]), item[1]);
+      }
+    }
+  } else if (typeof raw === "object") {
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      pushPair(k, v);
+    }
+  }
+  return out;
+}
 
 const MAX_BOB_ASSET_BYTES = 14 * 1024 * 1024;
 const MAX_BOB_ASSETS_PER_SESSION = 8;
@@ -738,7 +803,7 @@ class BobEngineManager {
   async evalCode(
     rec: BobSessionRecord,
     code: string,
-    options: { strict?: boolean; signal?: AbortSignal } = {}
+    options: { strict?: boolean; params?: Record<string, string | number | boolean> | Array<[string, string]>; signal?: AbortSignal } = {}
   ): Promise<{ observation: BobObservation; glbGenerated: boolean }> {
     this.wake();
     const dir = this.getSessionTempDir(rec.id);
@@ -753,6 +818,9 @@ class BobEngineManager {
       args.push("--no-strict");
     } else {
       args.push("--strict");
+    }
+    for (const [key, val] of sanitizeBobSetParams(options.params)) {
+      args.push("--set", `${key}=${val}`);
     }
     args.push("--out", glbPath, scriptPath);
 
@@ -914,6 +982,7 @@ class BobEngineManager {
       spp?: number;
       view?: BobViewName;
       pixelSize?: number;
+      params?: Record<string, string | number | boolean> | Array<string | [string, string]>;
     } = {}
   ): Promise<{ filePath?: string; buffer?: Buffer; mimeType: string; filename: string }> {
     const fmt = format.trim().toLowerCase();
@@ -1020,8 +1089,9 @@ class BobEngineManager {
       };
     }
 
-    // Mesh / Scene formats: glb, stl, obj, 3mf
-    const isSceneGlb = fmt === "glb" && options.scene !== false;
+    // Mesh / CAD / Scene formats (glb, stl, obj, 3mf, step, usdz, usda, ply, off, amf, dae, x3d, wrl)
+    const setParams = sanitizeBobSetParams(options.params);
+    const isSceneGlb = fmt === "glb" && options.scene !== false && setParams.length === 0;
     const outPath = ensureInsideDir(
       dir,
       path.join(dir, isSceneGlb ? "scene.glb" : `export.${fmt}`)
@@ -1039,6 +1109,9 @@ class BobEngineManager {
     if (options.scene !== false) {
       args.push("--scene");
     }
+    for (const [key, val] of setParams) {
+      args.push("--set", `${key}=${val}`);
+    }
     args.push("--format", fmt, "--out", outPath, scriptPath);
     const res = await this.runBob(args, {
       cwd: dir,
@@ -1048,18 +1121,66 @@ class BobEngineManager {
       throw new Error((res.stderr || res.stdout || `导出 ${fmt.toUpperCase()} 失败`).slice(0, 400));
     }
 
-    const mimeMap: Record<string, string> = {
-      glb: "model/gltf-binary",
-      stl: "model/stl",
-      obj: "text/plain; charset=utf-8",
-      "3mf": "model/3mf",
-    };
-
     return {
       filePath: outPath,
-      mimeType: mimeMap[fmt] || "application/octet-stream",
+      mimeType: BOB_EXPORT_MIME_MAP[fmt] || "application/octet-stream",
       filename: fmt === "glb" && options.scene !== false ? "bob-scene.glb" : `bob-model.${fmt}`,
     };
+  }
+
+  async convertMeshFile(
+    rec: BobSessionRecord,
+    options: {
+      filename: string;
+      buffer: Buffer;
+      outputFormat: string;
+      fromUnit?: string;
+      toUnit?: string;
+    }
+  ): Promise<{ buffer: Buffer; mimeType: string; filename: string }> {
+    this.wake();
+    const safeIn = sanitizeFilename(options.filename);
+    const inExt = path.extname(safeIn).toLowerCase();
+    if (!ALLOWED_CONVERT_INPUT_EXTS.has(inExt)) {
+      throw new Error(`不支持的转换输入格式：${inExt || "未知"}`);
+    }
+    const outFmt = options.outputFormat.trim().toLowerCase().replace(/^\./, "");
+    if (!ALLOWED_EXPORT_FORMATS.has(outFmt) || ["pipe", "png", "gif", "y4m"].includes(outFmt)) {
+      throw new Error(`不支持的转换目标格式：${outFmt}`);
+    }
+
+    const baseDir = this.getSessionTempDir(rec.id);
+    const workDir = fs.mkdtempSync(path.join(baseDir, "convert-"));
+    try {
+      const inPath = ensureInsideDir(workDir, path.join(workDir, safeIn));
+      const baseName = path.basename(safeIn, inExt).replace(/[^a-zA-Z0-9_-]/g, "_") || "model";
+      const outName = `${baseName}.${outFmt}`;
+      const outPath = ensureInsideDir(workDir, path.join(workDir, outName));
+      fs.writeFileSync(inPath, options.buffer);
+
+      const args = ["convert", inPath, outPath];
+      if (options.fromUnit && ALLOWED_BOB_UNITS.has(options.fromUnit)) {
+        args.push("--from", options.fromUnit);
+      }
+      if (options.toUnit && ALLOWED_BOB_UNITS.has(options.toUnit)) {
+        args.push("--to", options.toUnit);
+      }
+      const res = await this.runBob(args, { cwd: workDir, timeoutMs: BOB_DEFAULT_TIMEOUT_MS });
+      if (!fs.existsSync(outPath) || fs.statSync(outPath).size === 0) {
+        throw new Error((res.stderr || res.stdout || "格式转换失败").slice(0, 400));
+      }
+      return {
+        buffer: fs.readFileSync(outPath),
+        mimeType: BOB_EXPORT_MIME_MAP[outFmt] || "application/octet-stream",
+        filename: outName,
+      };
+    } finally {
+      try {
+        fs.rmSync(workDir, { recursive: true, force: true });
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
   }
 
   async inspectAssetMesh(
@@ -1870,11 +1991,12 @@ export function registerBobRoutes(app: Express, deps: EngineCoordinatorDeps): vo
       const rec = bobEngine.getOrCreateSession(extractSessionId(req));
       const code = typeof req.body?.code === "string" ? req.body.code : "";
       const strict = typeof req.body?.strict === "boolean" ? req.body.strict : true;
+      const params = req.body?.params;
       if (!code.trim()) {
         res.status(400).json({ error: "请输入 Bob-Pipe 脚本代码。" });
         return;
       }
-      const { observation } = await bobEngine.evalCode(rec, code, { strict });
+      const { observation } = await bobEngine.evalCode(rec, code, { strict, params });
       const snapshot = bobEngine.buildSnapshot(rec);
       res.json({ ...snapshot, observation });
     } catch (err) {
@@ -2043,6 +2165,13 @@ export function registerBobRoutes(app: Express, deps: EngineCoordinatorDeps): vo
           ? Math.min(1024, Math.max(256, Math.round(sizeNum)))
           : undefined;
 
+      const rawSet = req.query.set;
+      const setParams = Array.isArray(rawSet)
+        ? rawSet.map((v) => String(v))
+        : typeof rawSet === "string"
+          ? [rawSet]
+          : undefined;
+
       if (format !== "pipe") {
         deps.hibernateSculta();
         deps.setActiveEngine("bob");
@@ -2055,6 +2184,7 @@ export function registerBobRoutes(app: Express, deps: EngineCoordinatorDeps): vo
         fps,
         view,
         pixelSize,
+        params: setParams,
       });
       res.setHeader("Content-Type", exported.mimeType);
       res.setHeader("Cache-Control", "no-store");
@@ -2068,6 +2198,61 @@ export function registerBobRoutes(app: Express, deps: EngineCoordinatorDeps): vo
       } else {
         res.status(500).json({ error: "导出产物为空。" });
       }
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post("/api/bob/inspect-asset", async (req: Request, res: Response) => {
+    try {
+      const rec = bobEngine.getOrCreateSession(extractSessionId(req));
+      const filename = typeof req.body?.filename === "string" ? req.body.filename.trim() : "";
+      if (!filename) {
+        res.status(400).json({ error: "请提供需要检查的资产文件名。" });
+        return;
+      }
+      const diagnostics = await bobEngine.inspectAssetMesh(rec, filename);
+      res.json({ ok: true, filename, diagnostics });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post("/api/bob/convert", async (req: Request, res: Response) => {
+    try {
+      const rec = bobEngine.getOrCreateSession(extractSessionId(req));
+      const filename = typeof req.body?.filename === "string" ? req.body.filename.trim() : "";
+      const contentBase64 =
+        typeof req.body?.contentBase64 === "string" ? req.body.contentBase64 : "";
+      const outputFormat =
+        typeof req.body?.outputFormat === "string" ? req.body.outputFormat.trim() : "";
+      const fromUnit =
+        typeof req.body?.fromUnit === "string" ? req.body.fromUnit.trim().toLowerCase() : undefined;
+      const toUnit =
+        typeof req.body?.toUnit === "string" ? req.body.toUnit.trim().toLowerCase() : undefined;
+      if (!filename || !contentBase64 || !outputFormat) {
+        res.status(400).json({ error: "缺少待转换文件或目标格式。" });
+        return;
+      }
+      const buf = Buffer.from(contentBase64.replace(/^data:[^;]+;base64,/, ""), "base64");
+      if (buf.length === 0 || buf.length > MAX_BOB_ASSET_BYTES) {
+        res.status(400).json({ error: "文件为空或超过 14MB 上限。" });
+        return;
+      }
+      const converted = await bobEngine.convertMeshFile(rec, {
+        filename,
+        buffer: buf,
+        outputFormat,
+        fromUnit,
+        toUnit,
+      });
+      res.json({
+        ok: true,
+        filename: converted.filename,
+        mimeType: converted.mimeType,
+        bytes: converted.buffer.length,
+        dataBase64: converted.buffer.toString("base64"),
+      });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
     }
